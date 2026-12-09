@@ -1,0 +1,28 @@
+# Build outputs and caches
+.build_tmp/
+build/
+open-batterysecret/build/
+out/
+dist/
+*.o
+*.a
+*.so
+*.ko
+*.elf
+*.bin
+*.img
+
+# Never commit local user-extracted keyfiles
+*.keys
+*.key
+*.pem
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~
