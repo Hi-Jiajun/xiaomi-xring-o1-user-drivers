@@ -131,6 +131,7 @@ def check_dco_history(
     strict_dco_since: str | None = None,
     allow_legacy_baseline: bool = True,
     legacy_commits: frozenset[str] | None = None,
+    require_noreply: bool = True,
 ) -> dict:
     """Verify full git history for valid DCO Signed-off-by and noreply email hygiene.
 
@@ -246,6 +247,9 @@ def check_dco_history(
         if prefix_hits != len(sob_emails):
             missing_dco += 1
             errs.append(f"Malformed Signed-off-by DCO line in commit {sha[:12]}")
+            continue
+
+        if not require_noreply:
             continue
 
         all_noreply = (
@@ -779,6 +783,7 @@ def main() -> int:
         "--work-dir",
         help="NVMe scratch directory for --self-test (default: <root>/.build_tmp).",
     )
+    ap.add_argument("--require-noreply", action="store_true", help="Also require @users.noreply.github.com on author, committer, and Signed-off-by.")
     ap.add_argument("--json-out", help="Optional path to write JSON report.")
     args = ap.parse_args()
 
@@ -790,6 +795,7 @@ def main() -> int:
             args.dco_range,
             strict_dco_since=args.strict_dco_since,
             allow_legacy_baseline=not args.no_legacy_dco_allowlist,
+            require_noreply=args.require_noreply,
         )
         report["dco"] = dco
         if not dco["passed"]:
