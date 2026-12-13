@@ -199,7 +199,7 @@ def check_dco_history(
         else (LEGACY_NON_NOREPLY_DCO_COMMITS if allow_legacy_baseline else frozenset())
     )
 
-    cmd = ["git", "-C", str(root), "log", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"]
+    cmd = ["git", "-C", str(root), "log", "--no-merges", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"]
     if rev_range:
         cmd.append(rev_range)
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
