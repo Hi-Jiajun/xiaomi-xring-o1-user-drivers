@@ -2,10 +2,16 @@
 
 # XRING O1 Open Userspace Drivers
 
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Drivers Track — UniOHOS Docs Portal](https://uniohos.github.io/docs/devices/xiaomi-dijun)  
+> **Zero Proprietary Assets**: Zero vendor binaries, zero proprietary SDK headers, and strictly 0 bytes of vendor HMAC keys or session seed tables.
 
 OS-neutral, independent open-source userspace drivers and hardware control daemons for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra). Designed to run cleanly across mainline Linux (glibc / musl), OpenHarmony / HarmonyOS (`aarch64-linux-ohos` musl PIE), and Android-independent userspace stacks with zero proprietary binaries and zero vendor cryptographic key material.
 
-## Repository Layout and License Boundaries
+---
+
+## 1. Repository Layout and License Boundaries
 
 | Directory | Status | License | Scope |
 | :--- | :---: | :---: | :--- |
@@ -17,7 +23,9 @@ OS-neutral, independent open-source userspace drivers and hardware control daemo
 | [`modem-gpl2/`](modem-gpl2/) | Active (U-4a + U-4c) | `GPL-2.0-only` | Strict license-isolated standalone executable aggregation boundary (`OpenMIPC`, `OpenThinMD`, `OpenSpeechCCCI`, and `xring-wfc-xcap-ctl` for XCAP `simservs` + VoWiFi `WFC_*`/IKEv2 control plane; RCS carrier gateway auth excluded) communicating strictly over IPC/sockets; never statically or dynamically linked into Apache-2.0 binaries |
 | [`scripts/`](scripts/) | Active | `Apache-2.0` | Automated repository hygiene gate (`check_repo_hygiene.py`) and deterministic L1/L2/L3 build and verification pipeline (`build_and_verify.py`) |
 
-## Compliance and Security Guarantees
+---
+
+## 2. Compliance and Security Guarantees
 
 1. **Zero Proprietary Assets**: No vendor binaries (`.so`, `.ko`, `.img`, `.bin`, `.ta`), no proprietary SDK headers, and strictly **0 bytes** of vendor HMAC keys or session seed tables exist in this repository.
 2. **Strict License Isolation**: Apache-2.0 / MIT components never include headers from or link against `modem-gpl2/` (which carries its own `GPL-2.0-only` license as standalone IPC-only executables).
@@ -26,7 +34,9 @@ OS-neutral, independent open-source userspace drivers and hardware control daemo
    - L2: Dual-pass deterministic builds (`R1 == R2`) for Linux and `aarch64-linux-ohos` musl PIE, enforcing `fchmod=0`, `chmod=0`, `TEXTREL=0`, `GNU_RELRO`, `BIND_NOW`, `BTI+PAC`, minimal `DT_NEEDED`, and 100% SPDX coverage.
    - L3: Golden vector verification (RFC 4231 / RFC 2104 HMAC-SHA256) and independent virtual sysfs end-to-end replay across all 6 hardware charging scenarios.
 
-## Quick Start
+---
+
+## 3. Quick Start (30-Second Offline Verification)
 
 ```sh
 # Run repository hygiene gate
@@ -35,3 +45,19 @@ python3 scripts/check_repo_hygiene.py --root .
 # Build open-batterysecret for Linux host and run L1 + L2 + L3 gates
 make verify
 ```
+
+---
+
+## 4. Upstream & Downstream Ecosystem
+
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+- **UniOHOS BSP Consumers**: [`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) (`common/npu-bridge/npu-oss-adapter/`, `common/vpu-bridge/`, `common/ril-bridge/`)
+- **Companion Kernel & Firmware Track**: [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules), [`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware), [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
+
+---
+
+## 5. License & Compliance
+
+- Top-level drivers and frameworks are licensed under [`Apache-2.0`](LICENSE) / `Apache-2.0 OR MIT` ([`LICENSE-MIT`](LICENSE-MIT)); `modem-gpl2/` standalone IPC binaries reside in an isolated [`GPL-2.0-only`](modem-gpl2/LICENSE) directory.
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md).
+- **Non-Affiliation**: Independent open-source project, not affiliated with Xiaomi Corporation or any silicon vendor; hardware identifiers are used strictly for device compatibility.
