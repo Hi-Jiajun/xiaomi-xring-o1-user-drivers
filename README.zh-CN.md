@@ -2,7 +2,7 @@
 
 # XRING O1 开源用户态驱动仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-2563eb)](#5-开源许可证与合规) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
 
 > **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零专有资产红线**：仓库内严守零闭源二进制、零私有 SDK 头文件、零原厂密钥字节、零隐私标识与 100% SPDX 合规要求。
@@ -29,35 +29,39 @@
 
 1. **零专有资产红线**：零厂商二进制（`.so`、`.ko`、`.img`、`.bin`、`.ta`）、零专有 SDK 头文件，仓库内原厂 HMAC 密钥与会话种子表严格为 **0 字节**。
 2. **许可证严格物理隔离**：所有 `Apache-2.0` / `MIT` 组件严禁包含 `modem-gpl2/` 头文件或与其链接（`modem-gpl2/` 严格作为独立 `GPL-2.0-only` 进程通过 IPC/Socket 交互）。
-3. **四层确定性与安全加固构建**：
-   - **L1 宿主机并发与内存安全**：Normal + ASan+UBSan+LSan + TSan + Ubuntu 24.04 对齐 `-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3`（Clang/GCC 双检）。
+3. **三层确定性与安全加固构建（`open-batterysecret` `make verify`）**：
+   - **L1 宿主机 6 模式并发与内存安全**：覆盖 5 种编译配置（Normal、ASan+UBSan+LSan、TSan、Clang/GCC `-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3`）加独立 Makefile 宿主测试。
    - **L2 确定性构建与安全门禁**：Linux 与 `aarch64-linux-ohos` musl PIE 双遍确定性构建 `Clean R1 == R2`，强制校验 `fchmod=0`、`chmod=0`、`TEXTREL=0`、`GNU_RELRO`、`BIND_NOW`、`BTI+PAC`、最小 `DT_NEEDED` 与 0 密钥/0 二进制/0 隐私/100% SPDX。
    - **L3 黄金向量与虚拟 sysfs 端到端回放**：基于 RFC 2104 / RFC 4231 标准向量与独立虚拟 sysfs 夹具完整回放 6 大真实硬件充电与零轮询深睡场景。
 
 ---
 
-## 3. 快速上手（30 秒离线验证）
+## 3. 快速上手（宿主机快测与完整跨架构验证）
 
 ```sh
-# 运行仓库卫生门禁
+# 1. 宿主机基础快测（零外部 OHOS SDK 依赖，与 CI 口径一致）
 python3 scripts/check_repo_hygiene.py --root .
+make host test-obs test-npu test-timvx-aot
 
-# 为宿主机编译并运行 L1 + L2 + L3 全量验证门禁
+# 2. open-batterysecret 完整跨架构验证（6 模式 L1 + L2 + L3）
+# 运行前须在本地配置 aarch64-linux-ohos sysroot 与 LLVM builtins。
 make verify
 ```
+
+其余子模块（`vpu-stateless/`、`npu-nnrt/`、`npu-timvx-aot/`、`camera-cdi/`、`modem-gpl2/`）分别提供独立的 Makefile 验证目标。
 
 ---
 
 ## 4. 上下游协同与关联生态仓库
 
 - **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
-- **UniOHOS BSP 适配消费者**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp)（`common/npu-bridge/npu-oss-adapter/`、`common/vpu-bridge/`、`common/ril-bridge/`）
+- **UniOHOS BSP 适配消费者**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp)（`common/npu-bridge/`、`common/vpu-bridge/`、`common/ril-bridge/`）
 - **配套开源内核与固件轨**：[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)、[`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware)、[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
 ---
 
 ## 5. 开源许可证与合规
 
-- 顶层驱动与核心库采用 [`Apache-2.0`](LICENSE) / `Apache-2.0 OR MIT` 开源（[`LICENSE-MIT`](LICENSE-MIT)）；`modem-gpl2/` 独立进程目录遵循独立 [`GPL-2.0-only`](modem-gpl2/LICENSE) 授权。
+- **多目录许可证边界**：核心框架、`open-batterysecret/` 与 `scripts/` 采用 [`Apache-2.0`](LICENSE)；`vpu-stateless/`、`npu-nnrt/`、`npu-timvx-aot/` 与 `camera-cdi/` 采用 `Apache-2.0 OR MIT` 双许可（[`LICENSE-MIT`](LICENSE-MIT)）；`modem-gpl2/` 独立进程目录遵循独立 [`GPL-2.0-only`](modem-gpl2/LICENSE) 授权，严禁与 Apache-2.0 二进制链接。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **非官方声明**：本项目为独立开源工程，与小米科技及各芯片厂商无隶属或背书关系，文中型号与代号仅用于硬件兼容说明。
