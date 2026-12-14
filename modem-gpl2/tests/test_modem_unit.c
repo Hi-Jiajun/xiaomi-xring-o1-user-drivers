@@ -352,6 +352,127 @@ static void test_mipc_sessions_and_tsan(void)
     CHK(!mipc_session_next_deadline_ms(&tbl, &next_dl));
     CHK(mipc_session_active_count(&tbl) == 0u);
 
+    /* P1-30: mipc_session_complete_match preserves pending tx on msg_id/sim_ps_id mismatch */
+    {
+        uint16_t mtx = 0u;
+        mipc_pending_tx_t matched;
+        CHK(mipc_session_begin(&tbl, 1u, MIPC_SYS_AT_REQ, 33, 77u, 2000u, 500u, &mtx) == 0);
+        CHK(mipc_session_active_count(&tbl) == 1u);
+        CHK(mipc_session_complete_match(&tbl, mtx, MIPC_NW_GET_SIGNAL_REQ, 1u, &matched) == -EBADMSG);
+        CHK(mipc_session_active_count(&tbl) == 1u);
+        CHK(mipc_session_complete_match(&tbl, mtx, MIPC_SYS_AT_REQ, 0u, &matched) == -EBADMSG);
+        CHK(mipc_session_active_count(&tbl) == 1u);
+        CHK(mipc_session_complete_match(&tbl, mtx, MIPC_CALL_STATUS_IND, 1u, &matched) == -EINVAL);
+        CHK(mipc_session_active_count(&tbl) == 1u);
+        memset(&matched, 0, sizeof(matched));
+        CHK(mipc_session_complete_match(&tbl, mtx, MIPC_SYS_AT_REQ, 1u, &matched) == 0);
+        CHK(matched.client_fd == 33 && matched.client_seq == 77u &&
+            matched.msg_id == MIPC_SYS_AT_REQ && matched.sim_ps_id == 1u);
+        CHK(mipc_session_active_count(&tbl) == 0u);
+        CHK(mipc_session_complete_match(&tbl, mtx, MIPC_SYS_AT_REQ, 1u, &matched) == -ENOENT);
+    }
+
+    /* P1-30: mipc_validate_response & mipc_msg_result_ok verify type, slot, flags, and result */
+    {
+        uint8_t wire[128];
+        size_t wlen = 0u;
+        mipc_builder_t b;
+        mipc_decoded_msg_t dm;
+        uint32_t rcode = 99u;
+
+        /* Valid AT "OK" response */
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 0u, MIPC_SYS_AT_REQ, 5u) == 0);
+        CHK(mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "OK") == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == 0 && rcode == 0u);
+        CHK(mipc_validate_response(&dm, 6u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -EBADMSG);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_NW_GET_SIGNAL_REQ, 0u, true, &rcode) == -EBADMSG);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 1u, true, &rcode) == -EBADMSG);
+        dm.hdr.hdr_flags = 1u;
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -EBADMSG);
+
+        /* AT "ERROR" response fails result check */
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 0u, MIPC_SYS_AT_REQ, 5u) == 0);
+        CHK(mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "+CME ERROR: 3") == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -EIO && rcode != 0u);
+
+        /* Numeric RESULT=0 vs RESULT=7 and missing RESULT */
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 1u, MIPC_NW_GET_SIGNAL_REQ, 9u) == 0);
+        CHK(mipc_builder_add_u32(&b, MIPC_T_RESULT, 0u) == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 9u, MIPC_NW_GET_SIGNAL_REQ, 1u, true, &rcode) == 0 && rcode == 0u);
+
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 1u, MIPC_NW_GET_SIGNAL_REQ, 9u) == 0);
+        CHK(mipc_builder_add_u32(&b, MIPC_T_RESULT, 7u) == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 9u, MIPC_NW_GET_SIGNAL_REQ, 1u, true, &rcode) == -EIO && rcode == 7u);
+
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 0u, MIPC_SYS_AT_REQ, 5u) == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -ENOENT);
+
+        /* B6 (P1-30): strict canonical AT OK line matching rejects substring false positives */
+        CHK(mipc_at_response_is_ok("OK", 2u));
+        CHK(mipc_at_response_is_ok("\r\nOK\r\n", 6u));
+        CHK(mipc_at_response_is_ok("OK\r\n", 4u));
+        CHK(mipc_at_response_is_ok("+CGMR: T800-1.0\r\n\r\nOK\r\n", 23u));
+        CHK(!mipc_at_response_is_ok("", 0u));
+        CHK(!mipc_at_response_is_ok("\r\n\r\n", 4u));
+        CHK(!mipc_at_response_is_ok("NOT OK", 6u));
+        CHK(!mipc_at_response_is_ok("BROKEN_OK", 9u));
+        CHK(!mipc_at_response_is_ok("NOOK", 4u));
+        CHK(!mipc_at_response_is_ok("BROKEN", 6u));
+        CHK(!mipc_at_response_is_ok("OKAY", 4u));
+        CHK(!mipc_at_response_is_ok(" OK", 3u));
+        CHK(!mipc_at_response_is_ok("OK ", 3u));
+        CHK(!mipc_at_response_is_ok("ok", 2u));
+        CHK(!mipc_at_response_is_ok("ERROR: OK", 9u));
+        CHK(!mipc_at_response_is_ok("ERROR: OK\r\nOK\r\n", 15u));
+        CHK(!mipc_at_response_is_ok("OK\r\nERROR\r\n", 11u));
+        CHK(!mipc_at_response_is_ok("+CME ERROR: 3\r\nOK\r\n", 19u));
+        CHK(!mipc_at_response_is_ok("+CMS ERROR: 500", 15u));
+        CHK(!mipc_at_response_is_ok("NO CARRIER\r\nOK\r\n", 16u));
+        CHK(!mipc_at_response_is_ok("BUSY\r\nOK\r\n", 10u));
+        CHK(!mipc_at_response_is_ok("OK\r\nTRAILING", 12u));
+
+        {
+            static const char *const bad_at_cases[] = {
+                "NOT OK",
+                "BROKEN_OK",
+                "NOOK",
+                "BROKEN",
+                "ERROR: OK",
+                "ERROR: OK\r\nOK\r\n",
+                "OK\r\nERROR\r\n",
+                "+CMS ERROR: 500",
+                "OK\r\nEXTRA",
+            };
+            for (size_t bi = 0u; bi < sizeof(bad_at_cases) / sizeof(bad_at_cases[0]); bi++) {
+                rcode = 0u;
+                CHK(mipc_builder_init(&b, wire, sizeof(wire), 0u, MIPC_SYS_AT_REQ, 5u) == 0);
+                CHK(mipc_builder_add_cstr(&b, MIPC_T_AT_STR, bad_at_cases[bi]) == 0);
+                CHK(mipc_builder_finish(&b, &wlen) == 0);
+                CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+                CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -EIO &&
+                    rcode != 0u);
+            }
+        }
+
+        /* Duplicate MIPC_T_RESULT TLV must be rejected with -EBADMSG */
+        CHK(mipc_builder_init(&b, wire, sizeof(wire), 0u, MIPC_SYS_AT_REQ, 5u) == 0);
+        CHK(mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "OK") == 0);
+        CHK(mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "ERROR") == 0);
+        CHK(mipc_builder_finish(&b, &wlen) == 0);
+        CHK(mipc_decode_frame(wire, wlen, &dm) == 0);
+        CHK(mipc_validate_response(&dm, 5u, MIPC_SYS_AT_REQ, 0u, true, &rcode) == -EBADMSG);
+    }
+
     /* 8-thread concurrent TSan stress test */
     pthread_t th[8];
     mipc_tsan_arg_t args[8];

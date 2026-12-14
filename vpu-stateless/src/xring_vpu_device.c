@@ -797,8 +797,9 @@ XRING_VPU_API int xring_vpu_session_submit_and_wait(struct xring_vpu_session *s,
         return -EIO;
     }
     if (s->state != XRING_VPU_DEV_READY || s->fd < 0) {
+        int err = (s->fd < 0) ? -EBADF : -EIO;
         pthread_mutex_unlock(&s->lock);
-        return (s->fd < 0) ? -EBADF : -EIO;
+        return err;
     }
     if (byte_len > s->mem_param.cmdbuf_unit_size) {
         pthread_mutex_unlock(&s->lock);
@@ -1027,8 +1028,9 @@ XRING_VPU_API int xring_vpu_session_submit_slot_and_wait(struct xring_vpu_sessio
         return -EIO;
     }
     if (s->state != XRING_VPU_DEV_READY || s->fd < 0) {
+        int err = (s->fd < 0) ? -EBADF : -EIO;
         pthread_mutex_unlock(&s->lock);
-        return (s->fd < 0) ? -EBADF : -EIO;
+        return err;
     }
     if (s->cfg_param.module_type == XRING_VCMD_MOD_ENCODER) {
         pthread_mutex_unlock(&s->lock);

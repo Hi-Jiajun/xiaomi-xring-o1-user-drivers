@@ -160,6 +160,9 @@ struct xrisp_cdi_session {
     xrisp_ppm_wire_mode_t     wire_mode;
     bool                      is_v4l2;
     bool                      in_locked_op;
+    int                       last_v4l2_powerdown_rc;
+    int                       last_v4l2_sensor_powerdown_rc;
+    int                       last_v4l2_isp_powerdown_rc;
 
     xrisp_cdi_state_t         state;
     uint8_t                   cam_id;
@@ -701,6 +704,9 @@ typedef struct v4l2_ctx {
     bool                  isp_powered;
     bool                  isp_power_down_in_flight;
     bool                  isp_power_down_failed;
+    int                   last_powerdown_rc;
+    int                   last_sensor_powerdown_rc;
+    int                   last_isp_powerdown_rc;
     bool                  sensor_powered;
     bool                  has_powered_down_seq;
     uint8_t               powered_cam_id;
@@ -1346,15 +1352,24 @@ static int v4l2_sensor_power_down_if_needed(v4l2_ctx_t *vc, int *out_rc)
     } else {
         pd_rc = -EBADF;
     }
+    if (pd_rc != 0) {
+        if (vc->last_sensor_powerdown_rc == 0)
+            vc->last_sensor_powerdown_rc = pd_rc;
+        if (vc->last_powerdown_rc == 0)
+            vc->last_powerdown_rc = pd_rc;
+    }
     if (out_rc)
         *out_rc = pd_rc;
     return pd_rc;
 }
 
-static void v4l2_teardown(v4l2_ctx_t *vc)
+static int v4l2_teardown(v4l2_ctx_t *vc)
 {
+    int first_pd_rc;
+
     if (!vc)
-        return;
+        return 0;
+    first_pd_rc = vc->last_powerdown_rc;
     /*
      * Guard 2: strict hardware teardown ordering:
      *   SENSOR_POWER_DOWN (if still armed) -> munmap -> ISP_POWER_DOWN ->
@@ -1364,10 +1379,21 @@ static void v4l2_teardown(v4l2_ctx_t *vc)
     if (vc->sensor_powered) {
         if (vc->has_powered_down_seq && vc->dev_fd >= 0) {
             int pd_rc = 0;
-            (void)v4l2_sensor_power_down_if_needed(vc, &pd_rc);
+            int sprc = v4l2_sensor_power_down_if_needed(vc, &pd_rc);
+            int eff_rc = (pd_rc != 0) ? pd_rc : sprc;
+            if (eff_rc != 0) {
+                if (vc->last_sensor_powerdown_rc == 0)
+                    vc->last_sensor_powerdown_rc = eff_rc;
+                if (first_pd_rc == 0)
+                    first_pd_rc = eff_rc;
+            }
         } else {
             vc->sensor_powered = false;
             vc->has_powered_down_seq = false;
+            if (vc->last_sensor_powerdown_rc == 0)
+                vc->last_sensor_powerdown_rc = -EBADF;
+            if (first_pd_rc == 0)
+                first_pd_rc = -EBADF;
         }
     }
     v4l2_close_edr_fd(vc);
@@ -1390,9 +1416,16 @@ static void v4l2_teardown(v4l2_ctx_t *vc)
         isp_pd_rc = v4l2_ctrl_ioctl(vc->dev_fd, XRISP_IOC_CAMERA_CMD,
                                     XRISP_CAM_CMD_ISP_POWER_DOWN, &pd, sizeof(pd));
         vc->isp_power_down_in_flight = false;
-        if (isp_pd_rc != 0)
+        if (isp_pd_rc != 0) {
             vc->isp_power_down_failed = true;
+            if (vc->last_isp_powerdown_rc == 0)
+                vc->last_isp_powerdown_rc = isp_pd_rc;
+            if (first_pd_rc == 0)
+                first_pd_rc = isp_pd_rc;
+        }
     }
+    if (first_pd_rc != 0 && vc->last_powerdown_rc == 0)
+        vc->last_powerdown_rc = first_pd_rc;
     v4l2_release_probe_region(vc);
     if (vc->wdt_evt_subscribed && vc->dev_fd >= 0) {
         struct v4l2_event_subscription sub;
@@ -1460,6 +1493,7 @@ static void v4l2_teardown(v4l2_ctx_t *vc)
         vc->dev_fd = -1;
         close(dfd);
     }
+    return first_pd_rc;
 }
 
 static int v4l2_op_send_ppm(void *ctx, const uint8_t *wire, size_t len, uint32_t timeout_ms)
@@ -2227,6 +2261,16 @@ int xrisp_cdi_v4l2_sensor_power(xrisp_cdi_session_t *sess,
         vc->sensor_powered = false;
         vc->has_powered_down_seq = false;
         rc = v4l2_sensor_power_ioctl(vc, cam_id, false, seq, NULL);
+        if (rc != 0) {
+            if (vc->last_sensor_powerdown_rc == 0)
+                vc->last_sensor_powerdown_rc = rc;
+            if (vc->last_powerdown_rc == 0)
+                vc->last_powerdown_rc = rc;
+            if (sess->last_v4l2_sensor_powerdown_rc == 0)
+                sess->last_v4l2_sensor_powerdown_rc = rc;
+            if (sess->last_v4l2_powerdown_rc == 0)
+                sess->last_v4l2_powerdown_rc = rc;
+        }
     }
     sess->in_locked_op = prev_in_op;
     pthread_mutex_unlock(&sess->lock);
@@ -2248,8 +2292,16 @@ void xrisp_cdi_v4l2_emergency_teardown(xrisp_cdi_session_t *sess)
         return;
     nested = sess->in_locked_op;
     sess->in_locked_op = true;
-    if (sess->is_v4l2 && sess->tx_ctx)
-        v4l2_teardown((v4l2_ctx_t *)sess->tx_ctx);
+    if (sess->is_v4l2 && sess->tx_ctx) {
+        v4l2_ctx_t *vc = (v4l2_ctx_t *)sess->tx_ctx;
+        int td_rc = v4l2_teardown(vc);
+        if (vc->last_sensor_powerdown_rc != 0 && sess->last_v4l2_sensor_powerdown_rc == 0)
+            sess->last_v4l2_sensor_powerdown_rc = vc->last_sensor_powerdown_rc;
+        if (vc->last_isp_powerdown_rc != 0 && sess->last_v4l2_isp_powerdown_rc == 0)
+            sess->last_v4l2_isp_powerdown_rc = vc->last_isp_powerdown_rc;
+        if (td_rc != 0 && sess->last_v4l2_powerdown_rc == 0)
+            sess->last_v4l2_powerdown_rc = td_rc;
+    }
     if (!nested) {
         if (sess->is_v4l2 && sess->tx_ctx) {
             v4l2_ctx_t *vc = (v4l2_ctx_t *)sess->tx_ctx;
@@ -3617,16 +3669,36 @@ int xrisp_cdi_close(xrisp_cdi_session_t *sess)
     return first_err;
 }
 
-void xrisp_cdi_destroy(xrisp_cdi_session_t *sess)
+int xrisp_cdi_destroy_detail(xrisp_cdi_session_t *sess,
+                             int *out_sensor_powerdown_rc,
+                             int *out_isp_powerdown_rc)
 {
+    int close_rc;
+    int pd_rc;
+    int sns_pd_rc;
+    int isp_pd_rc;
+
+    if (out_sensor_powerdown_rc)
+        *out_sensor_powerdown_rc = 0;
+    if (out_isp_powerdown_rc)
+        *out_isp_powerdown_rc = 0;
     if (!sess)
-        return;
+        return 0;
     pthread_mutex_lock(&sess->lock);
     sess->in_locked_op = true;
-    (void)xrisp_cdi_close(sess);
+    close_rc = xrisp_cdi_close(sess);
+    pd_rc = sess->last_v4l2_powerdown_rc;
+    sns_pd_rc = sess->last_v4l2_sensor_powerdown_rc;
+    isp_pd_rc = sess->last_v4l2_isp_powerdown_rc;
     if (sess->is_v4l2 && sess->tx_ctx) {
         v4l2_ctx_t *vc = (v4l2_ctx_t *)sess->tx_ctx;
-        v4l2_teardown(vc);
+        int td_rc = v4l2_teardown(vc);
+        if (vc->last_sensor_powerdown_rc != 0 && sns_pd_rc == 0)
+            sns_pd_rc = vc->last_sensor_powerdown_rc;
+        if (vc->last_isp_powerdown_rc != 0 && isp_pd_rc == 0)
+            isp_pd_rc = vc->last_isp_powerdown_rc;
+        if (td_rc != 0 && pd_rc == 0)
+            pd_rc = td_rc;
         sess->tx_ctx = NULL;
         sess->ops.close_fn = NULL;
         free(vc);
@@ -3637,10 +3709,33 @@ void xrisp_cdi_destroy(xrisp_cdi_session_t *sess)
         sess->ops.close_fn = NULL;
         cfn(ctx);
     }
+    if (pd_rc == 0)
+        pd_rc = (sns_pd_rc != 0) ? sns_pd_rc : isp_pd_rc;
     sess->in_locked_op = false;
     pthread_mutex_unlock(&sess->lock);
     (void)pthread_mutex_destroy(&sess->lock);
     free(sess);
+    if (out_sensor_powerdown_rc)
+        *out_sensor_powerdown_rc = sns_pd_rc;
+    if (out_isp_powerdown_rc)
+        *out_isp_powerdown_rc = isp_pd_rc;
+    return (pd_rc != 0) ? pd_rc : close_rc;
+}
+
+int xrisp_cdi_destroy_ex(xrisp_cdi_session_t *sess, int *out_powerdown_rc)
+{
+    int sns_pd_rc = 0;
+    int isp_pd_rc = 0;
+    int rc = xrisp_cdi_destroy_detail(sess, &sns_pd_rc, &isp_pd_rc);
+    int pd_rc = (sns_pd_rc != 0) ? sns_pd_rc : isp_pd_rc;
+    if (out_powerdown_rc)
+        *out_powerdown_rc = pd_rc;
+    return rc;
+}
+
+void xrisp_cdi_destroy(xrisp_cdi_session_t *sess)
+{
+    (void)xrisp_cdi_destroy_ex(sess, NULL);
 }
 
 /* =========================================================================
@@ -6111,9 +6206,16 @@ v4l2_cleanup:
                 (void)v4l2_sensor_power_down_if_needed(vc, &pd_rc);
                 diag.sensor_power_down_sent = 1u;
                 diag.power_down_rc = pd_rc;
-                if (rc == 0 && pd_rc != 0) {
-                    diag.stage = XRISP_RAW10_STAGE_SENSOR_POWER_DOWN;
-                    rc = pd_rc;
+                /*
+                 * B5 (P1-29): NEVER fold sensor power-down failure into capture_rc!
+                 * Record it into session power-down teardown state so destroy_ex() /
+                 * destroy_detail() surfaces hw_powerdown_ok=false independently.
+                 */
+                if (pd_rc != 0) {
+                    if (sess->last_v4l2_sensor_powerdown_rc == 0)
+                        sess->last_v4l2_sensor_powerdown_rc = pd_rc;
+                    if (sess->last_v4l2_powerdown_rc == 0)
+                        sess->last_v4l2_powerdown_rc = pd_rc;
                 }
             }
             if (vc->edr_seen) {

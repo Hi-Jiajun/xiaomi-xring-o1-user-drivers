@@ -46,6 +46,7 @@ extern "C" {
 #define XRING_AOT_VPMN_MAX_FILE_BYTES    (128u * 1024u * 1024u)
 #define XRING_AOT_VPMN_MAX_TENSOR_BYTES  (256u * 1024u * 1024u)
 #define XRING_AOT_VPMN_VIP_SRAM_MAX      (10u * 1024u * 1024u)
+#define XRING_AOT_MAX_BASENAME_LEN       180u
 
 #define XRING_AOT_NBG_F_ALLOW_ANY_TARGET (1u << 0)
 #define XRING_AOT_NBG_F_ALLOW_XCRC_TAG   (1u << 1)   /* default OFF: forbid +0x148/+0x14C mutation */
@@ -92,9 +93,22 @@ XRING_AOT_API int xring_aot_nbg_validate(const uint8_t *buf, size_t len,
 XRING_AOT_API int xring_aot_read_file_safe(const char *path, size_t max_bytes,
                                            uint8_t **out_buf, size_t *out_len);
 
+#include <sys/types.h>
+
 /*
- * Atomic regular-file writer using O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC (mode 0644),
- * fsync(), close(), and renameat(). Strictly ZERO chmod/fchmod calls.
+ * Write all bytes to fd using caller-supplied write callback (or POSIX write
+ * when write_fn is NULL). Retries EINTR and returns -EIO immediately if
+ * write_fn returns 0 (preventing zero-progress infinite loops).
+ */
+XRING_AOT_API int xring_aot_write_all_with_fn(int fd,
+                                              const uint8_t *data, size_t len,
+                                              ssize_t (*write_fn)(int, const void *, size_t));
+
+/*
+ * Atomic regular-file writer using same-directory O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC
+ * (mode 0644), write()==0 -> -EIO guard, fsync(), readback integrity check,
+ * close(), and renameat(). Preserves any existing target on failure.
+ * Strictly ZERO chmod/fchmod calls.
  */
 XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
                                               const uint8_t *data, size_t len);

@@ -2298,11 +2298,55 @@ static void test_t10_isp_power_down_failure_degradation(const char *tmp_dir)
          * SMMU/MPU regions from under a potentially live R82; it MUST still
          * unmap/close all CPU mappings, probe fds, shm fd, and dev_fd so
          * kernel xrisp_cdm_res_close() performs forced safe teardown.
+         * P1-29: xrisp_cdi_destroy_ex() must surface the power-down errno while
+         * keeping identical hardware release ordering.
          */
-        xrisp_cdi_destroy(s);
+        {
+            int pd_rc = 0;
+            int td_rc = xrisp_cdi_destroy_ex(s, &pd_rc);
+            CHK(td_rc == -errnos[i] && pd_rc == -errnos[i]);
+        }
         assert_hard_order_invariants("T10-isp-pd-fail", true, false);
         CHK(g_mock.probe_cbm_rel_calls == 0u);
         CHK(g_mock.probe_free_reg_calls == 0u);
+    }
+
+    /* P1-29: clean teardown returns 0 / pd_rc == 0, and failed sensor power-down during teardown returns -EIO. */
+    {
+        xrisp_cdi_session_t *s = NULL;
+        xrisp_cdi_probe_opts_t opts;
+        xrisp_cdi_probe_diag_t diag;
+        int pd_rc = -1;
+        mock_reset(tmp_dir);
+        CHK(open_mock_session(tmp_dir, 3000u, &s) == 0);
+        memset(&opts, 0, sizeof(opts));
+        opts.cam_id = 1u;
+        opts.power_sensor = 1u;
+        opts.sensormodule_buf = sm;
+        opts.sensormodule_len = 0x20000u;
+        CHK(xrisp_cdi_probe_ex(s, &opts, &diag) == 0);
+        CHK(xrisp_cdi_destroy_ex(s, &pd_rc) == 0 && pd_rc == 0);
+        assert_hard_order_invariants("T10-clean-destroy-ex", true, true);
+    }
+    {
+        xrisp_cdi_session_t *s = NULL;
+        xrisp_cdi_probe_opts_t opts;
+        xrisp_cdi_probe_diag_t diag;
+        int pd_rc = 0;
+        mock_reset(tmp_dir);
+        g_mock.fail_sensor_pd_errno = EIO;
+        CHK(open_mock_session(tmp_dir, 3000u, &s) == 0);
+        g_mock.reenter_at = REENTER_IN_POLL;
+        g_mock.reenter_sess = s;
+        memset(&opts, 0, sizeof(opts));
+        opts.cam_id = 1u;
+        opts.power_sensor = 1u;
+        opts.sensormodule_buf = sm;
+        opts.sensormodule_len = 0x20000u;
+        CHK(xrisp_cdi_probe_ex(s, &opts, &diag) == -EBADF);
+        CHK(g_mock.reenter_fired && g_mock.sensor_pd_calls == 1u);
+        CHK(xrisp_cdi_destroy_ex(s, &pd_rc) == -EIO && pd_rc == -EIO);
+        assert_hard_order_invariants("T10-sensor-pd-destroy-ex", true, true);
     }
 
     free(sm);

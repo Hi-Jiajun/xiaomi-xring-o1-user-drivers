@@ -19,6 +19,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 
+def check(cond: bool, msg: object = "") -> None:
+    if not cond:
+        raise RuntimeError(f"L3 check failed: {msg}")
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -50,23 +55,23 @@ def test_ctypes_shared_lib(so_path: Path) -> dict:
 
     lib.xring_npu_version_string.restype = ctypes.c_char_p
     ver = lib.xring_npu_version_string().decode("ascii")
-    assert ver == "0.1.0", f"unexpected version {ver!r}"
+    check(ver == "0.1.0", f"unexpected version {ver!r}")
 
     lib.xring_npu_crc32.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.xring_npu_crc32.restype = ctypes.c_uint32
-    assert lib.xring_npu_crc32(b"123456789", 9) == 0xCBF43926
+    check(lib.xring_npu_crc32(b"123456789", 9) == 0xCBF43926, 'lib.xring_npu_crc32(b"123456789", 9) == 0xCBF43926')
 
     lib.xring_npu_sha256.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
     lib.xring_npu_sha256.restype = None
     digest = ctypes.create_string_buffer(32)
     lib.xring_npu_sha256(b"abc", 3, digest)
-    assert digest.raw.hex() == hashlib.sha256(b"abc").hexdigest()
+    check(digest.raw.hex() == hashlib.sha256(b"abc").hexdigest(), 'digest.raw.hex() == hashlib.sha256(b"abc").hexdigest()')
 
     lib.xring_npu_vip_sram_quota_for_cores.argtypes = [ctypes.c_uint32]
     lib.xring_npu_vip_sram_quota_for_cores.restype = ctypes.c_uint32
     quotas = [lib.xring_npu_vip_sram_quota_for_cores(c) for c in range(0, 8)]
     mib = 1024 * 1024
-    assert quotas == [0, 2 * mib, 4 * mib, 6 * mib, 8 * mib, 9 * mib, 10 * mib, 0], quotas
+    check(quotas == [0, 2 * mib, 4 * mib, 6 * mib, 8 * mib, 9 * mib, 10 * mib, 0], quotas)
 
     lib.xring_npu_nnrt_get_supported_ops.argtypes = [
         ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_bool),
@@ -74,16 +79,16 @@ def test_ctypes_shared_lib(so_path: Path) -> dict:
     lib.xring_npu_nnrt_get_supported_ops.restype = ctypes.c_int
     ids = (ctypes.c_uint32 * 5)(0, 202, 203, 211, 212)
     sup = (ctypes.c_bool * 5)()
-    assert lib.xring_npu_nnrt_get_supported_ops(ids, 5, sup) == 0
-    assert list(sup) == [True, True, True, True, False], list(sup)
+    check(lib.xring_npu_nnrt_get_supported_ops(ids, 5, sup) == 0, 'lib.xring_npu_nnrt_get_supported_ops(ids, 5, sup) == 0')
+    check(list(sup) == [True, True, True, True, False], list(sup))
 
     lib.xring_npu_ranges_overlap_u64.argtypes = [
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
     ]
     lib.xring_npu_ranges_overlap_u64.restype = ctypes.c_bool
-    assert lib.xring_npu_ranges_overlap_u64(0, 128, 127, 128) is True
-    assert lib.xring_npu_ranges_overlap_u64(0, 128, 128, 128) is False
-    assert lib.xring_npu_ranges_overlap_u64((1 << 64) - 16, 64, (1 << 64) - 4, 8) is True
+    check(lib.xring_npu_ranges_overlap_u64(0, 128, 127, 128) is True, 'lib.xring_npu_ranges_overlap_u64(0, 128, 127, 128) is True')
+    check(lib.xring_npu_ranges_overlap_u64(0, 128, 128, 128) is False, 'lib.xring_npu_ranges_overlap_u64(0, 128, 128, 128) is False')
+    check(lib.xring_npu_ranges_overlap_u64((1 << 64) - 16, 64, (1 << 64) - 4, 8) is True, 'lib.xring_npu_ranges_overlap_u64((1 << 64) - 16, 64, (1 << 64) - 4, 8) is True')
 
     # Virtual /dev/hpc-* session lifecycle via opaque byte buffers (oversized safely)
     mock_buf = ctypes.create_string_buffer(8192)
@@ -116,17 +121,17 @@ def test_ctypes_shared_lib(so_path: Path) -> dict:
     lib.xring_npu_session_destroy.argtypes = [ctypes.c_void_p]
     lib.xring_npu_session_destroy.restype = ctypes.c_int
 
-    assert lib.xring_npu_mock_dev_init(mock_buf) == 0
+    check(lib.xring_npu_mock_dev_init(mock_buf) == 0, 'lib.xring_npu_mock_dev_init(mock_buf) == 0')
     lib.xring_npu_mock_dev_ops(mock_buf, ops_buf)
     ctypes.memmove(cfg_buf, ctypes.byref(ctypes.c_void_p(ctypes.addressof(ops_buf))), ctypes.sizeof(ctypes.c_void_p))
-    assert lib.xring_npu_session_create(cfg_buf, ctypes.byref(sess_ptr)) == 0
-    assert lib.xring_npu_session_power_up(sess_ptr) == 0
-    assert lib.xring_npu_session_set_freq(sess_ptr, 4, 0, ctypes.byref(applied_hz)) == 0
-    assert applied_hz.value == 1200000000
+    check(lib.xring_npu_session_create(cfg_buf, ctypes.byref(sess_ptr)) == 0, 'lib.xring_npu_session_create(cfg_buf, ctypes.byref(sess_ptr)) == 0')
+    check(lib.xring_npu_session_power_up(sess_ptr) == 0, 'lib.xring_npu_session_power_up(sess_ptr) == 0')
+    check(lib.xring_npu_session_set_freq(sess_ptr, 4, 0, ctypes.byref(applied_hz)) == 0, 'lib.xring_npu_session_set_freq(sess_ptr, 4, 0, ctypes.byref(applied_hz)) == 0')
+    check(applied_hz.value == 1200000000, 'applied_hz.value == 1200000000')
     lib.xring_npu_mock_dev_advance_ms(mock_buf, 1000)
-    assert lib.xring_npu_session_release_idle(sess_ptr, False, ctypes.byref(released)) == 0
-    assert released.value is True
-    assert lib.xring_npu_session_destroy(sess_ptr) == 0
+    check(lib.xring_npu_session_release_idle(sess_ptr, False, ctypes.byref(released)) == 0, 'lib.xring_npu_session_release_idle(sess_ptr, False, ctypes.byref(released)) == 0')
+    check(released.value is True, 'released.value is True')
+    check(lib.xring_npu_session_destroy(sess_ptr) == 0, 'lib.xring_npu_session_destroy(sess_ptr) == 0')
     lib.xring_npu_mock_dev_destroy(mock_buf)
 
     # Verify real RPMSG / NTD / PatchIO / DMA-BUF / exec_hw_bundle exports & PatchIO round-trip
@@ -158,7 +163,7 @@ def test_ctypes_shared_lib(so_path: Path) -> dict:
         "xring_npu_vip_parse_xncb_v2",
         "xring_npu_session_exec_hw_nbg",
     ):
-        assert hasattr(lib, sym), f"missing exported symbol {sym}"
+        check(hasattr(lib, sym), f"missing exported symbol {sym}")
 
     class _PatchIoNet(ctypes.Structure):
         _fields_ = [
@@ -180,10 +185,10 @@ def test_ctypes_shared_lib(so_path: Path) -> dict:
     raw_len = ctypes.c_uint32(0)
     aln_len = ctypes.c_uint32(0)
     pio_buf = ctypes.create_string_buffer(4096)
-    assert lib.xring_npu_patchio_serialize(ctypes.byref(pnet), 1, pio_buf, 4096,
-                                           ctypes.byref(raw_len), ctypes.byref(aln_len)) == 0
-    assert raw_len.value == 20 and aln_len.value == 4096
-    assert struct.unpack_from("<5I", pio_buf.raw, 0) == (2, 0x00801000, 0x00802000, 1, 0x00803000)
+    check(lib.xring_npu_patchio_serialize(ctypes.byref(pnet), 1, pio_buf, 4096,
+                                           ctypes.byref(raw_len), ctypes.byref(aln_len)) == 0, 'lib.xring_npu_patchio_serialize(ctypes.byref(pnet), 1, pio_buf, 4096,\n                                           ctypes.byref(raw_len), ctypes.byref(aln_len)) == 0')
+    check(raw_len.value == 20 and aln_len.value == 4096, 'raw_len.value == 20 and aln_len.value == 4096')
+    check(struct.unpack_from("<5I", pio_buf.raw, 0) == (2, 0x00801000, 0x00802000, 1, 0x00803000), 'struct.unpack_from("<5I", pio_buf.raw, 0) == (2, 0x00801000, 0x00802000, 1, 0x00803000)')
 
     return {"version": ver, "ctypes_virtual_session": True, "vip_sram_10mib_ok": True, "patchio_ctypes_ok": True}
 
@@ -277,7 +282,7 @@ def build_exec_vpmn_nbg(name: str = "l3_exec_v21", cores: int = 2) -> bytes:
     wr_sec(26, off, st_tbl_sz)
     wr32(off + 0, 0); wr32(off + 4, nn_cmd_sz); wr32(off + 8, nn_cmd_sz); wr32(off + 12, sh_cmd_sz)
     off += st_tbl_sz
-    assert off == total
+    check(off == total, 'off == total')
 
     patches = [
         (0, 0x0C, 0, 0, 0, 1),  # NN main_cmd <- nn_desc
@@ -306,7 +311,7 @@ def build_exec_vpmn_nbg(name: str = "l3_exec_v21", cores: int = 2) -> bytes:
 def build_xncb_bundle(core_count: int, vip_sram: int, n_in: int, n_out: int,
                       cmd_payload: bytes, flags: int = 1) -> bytes:
     """Build a deterministic independent XNCB v1 command bundle independently in Python."""
-    assert len(cmd_payload) >= 16
+    check(len(cmd_payload) >= 16, 'len(cmd_payload) >= 16')
     patches = []
     for i in range(n_in):
         patches.append((3, i, 0, (len(patches) * 4) if (len(patches) * 4 + 4 <= len(cmd_payload)) else 0, 0))
@@ -352,12 +357,12 @@ def main() -> int:
     scenarios_passed = 0
 
     # S1: help / version / selftest / --self-test
-    assert "xring-npu-ctl" in run_cli(bin_path, ["--help"], env=env)
-    assert run_cli(bin_path, ["--version"], env=env).strip() == "xring-npu-ctl 0.1.0"
+    check("xring-npu-ctl" in run_cli(bin_path, ["--help"], env=env), '"xring-npu-ctl" in run_cli(bin_path, ["--help"], env=env)')
+    check(run_cli(bin_path, ["--version"], env=env).strip() == "xring-npu-ctl 0.1.0", 'run_cli(bin_path, ["--version"], env=env).strip() == "xring-npu-ctl 0.1.0"')
     st_txt = run_cli(bin_path, ["--self-test"], env=env)
-    assert "XRING_NPU_SELFTEST_PASS" in st_txt
+    check("XRING_NPU_SELFTEST_PASS" in st_txt, '"XRING_NPU_SELFTEST_PASS" in st_txt')
     st_js = json.loads(run_cli(bin_path, ["selftest", "--json"], env=env))
-    assert st_js["passed"] is True and st_js["checks"] >= 8
+    check(st_js["passed"] is True and st_js["checks"] >= 8, 'st_js["passed"] is True and st_js["checks"] >= 8')
     scenarios_passed += 1
 
     # S2: strict CLI usage rejections (rc == 2)
@@ -442,18 +447,18 @@ def main() -> int:
         p2 = work_dir / f"r2_{fname}"
         j1 = json.loads(run_cli(bin_path, ["nbg-synth", "--out", str(p1), *p_args, "--json"], env=env))
         j2 = json.loads(run_cli(bin_path, ["nbg-synth", "--out", str(p2), *p_args, "--json"], env=env))
-        assert j1["valid"] is True and j1["has_xcrc"] is True
+        check(j1["valid"] is True and j1["has_xcrc"] is True, 'j1["valid"] is True and j1["has_xcrc"] is True')
         h1, h2 = sha256_file(p1), sha256_file(p2)
-        assert h1 == h2 and h1 == j1["sha256"] and h2 == j2["sha256"]
+        check(h1 == h2 and h1 == j1["sha256"] and h2 == j2["sha256"], 'h1 == h2 and h1 == j1["sha256"] and h2 == j2["sha256"]')
         insp = json.loads(run_cli(bin_path, ["nbg-inspect", str(p1), "--json"], env=env))
-        assert insp["valid"] is True and insp["sha256"] == h1
+        check(insp["valid"] is True and insp["sha256"] == h1, 'insp["valid"] is True and insp["sha256"] == h1')
         val = json.loads(run_cli(bin_path, [
             "nbg-validate", str(p1), "--require-integrity",
             "--crc32", j1["file_crc32"][2:], "--sha256", h1, "--json",
         ], env=env))
-        assert val["valid"] is True
+        check(val["valid"] is True, 'val["valid"] is True')
         if fname == "golden_int4_6c_10mib.nb":
-            assert insp["inputs"][0]["scale_bits"] == "0x00000000"
+            check(insp["inputs"][0]["scale_bits"] == "0x00000000", 'insp["inputs"][0]["scale_bits"] == "0x00000000"')
         if gdir_out:
             shutil.copy2(p1, gdir_out / fname)
         golden_hashes[fname] = h1
@@ -467,15 +472,15 @@ def main() -> int:
         bad[flip_off] ^= 0x04
         tampered.write_bytes(bad)
         ej = json.loads(run_cli(bin_path, ["nbg-validate", str(tampered), "--json"], env=env, expect_rc=1))
-        assert ej["valid"] is False
+        check(ej["valid"] is False, 'ej["valid"] is False')
 
     nocrc = work_dir / "nocrc.nb"
     run_cli(bin_path, ["nbg-synth", "--out", str(nocrc), "--no-crc", "--json"], env=env)
-    assert json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--json"], env=env))["valid"] is True
-    assert json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--require-integrity", "--json"], env=env, expect_rc=1))["valid"] is False
-    assert json.loads(run_cli(bin_path, [
+    check(json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--json"], env=env))["valid"] is True, 'json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--json"], env=env))["valid"] is True')
+    check(json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--require-integrity", "--json"], env=env, expect_rc=1))["valid"] is False, 'json.loads(run_cli(bin_path, ["nbg-validate", str(nocrc), "--require-integrity", "--json"], env=env, expect_rc=1))["valid"] is False')
+    check(json.loads(run_cli(bin_path, [
         "nbg-validate", str(nocrc), "--require-integrity", "--sha256", sha256_file(nocrc), "--json",
-    ], env=env))["valid"] is True
+    ], env=env))["valid"] is True, 'json.loads(run_cli(bin_path, [\n        "nbg-validate", str(nocrc), "--require-integrity", "--sha256", sha256_file(nocrc), "--json",\n    ], env=env))["valid"] is True')
     # Over-quota synth rejected (1 core > 2 MiB)
     run_cli(bin_path, ["nbg-synth", "--out", str(work_dir / "over.nb"), "--cores", "1", "--vip-sram", "2097153", "--json"], env=env, expect_rc=1)
     scenarios_passed += 1
@@ -510,10 +515,10 @@ def main() -> int:
     (sysfs / "min_freq").write_text("177000000\n", encoding="utf-8")
     (sysfs / "max_freq").write_text("1200000000\n", encoding="utf-8")
     di = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(sysfs), "--json"], env=env))
-    assert di["chip_id"] == "0x9000" and di["customer_id"] == "0x1000002b"
-    assert di["vip_sram_total_bytes"] == 10485760 and di["axi_sram_bytes"] == 0
-    assert di["ocm_usable_bytes"] == 258048
-    assert di["sysfs_cur_freq_hz"] == 855000000 and di["powered_on"] is True
+    check(di["chip_id"] == "0x9000" and di["customer_id"] == "0x1000002b", 'di["chip_id"] == "0x9000" and di["customer_id"] == "0x1000002b"')
+    check(di["vip_sram_total_bytes"] == 10485760 and di["axi_sram_bytes"] == 0, 'di["vip_sram_total_bytes"] == 10485760 and di["axi_sram_bytes"] == 0')
+    check(di["ocm_usable_bytes"] == 258048, 'di["ocm_usable_bytes"] == 258048')
+    check(di["sysfs_cur_freq_hz"] == 855000000 and di["powered_on"] is True, 'di["sysfs_cur_freq_hz"] == 855000000 and di["powered_on"] is True')
 
     # Realistic Linux sysfs devfreq symlink: sys/class/devfreq/npu_freq -> ../../devices/platform/npu_freq/devfreq/npu_freq
     sr_df = work_dir / "df_sr"
@@ -529,8 +534,8 @@ def main() -> int:
         df_lnk.unlink()
     df_lnk.symlink_to("../../devices/platform/npu_freq/devfreq/npu_freq")
     di_sym = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(df_lnk), "--json"], env=env))
-    assert di_sym["sysfs_cur_freq_hz"] == 355000000 and di_sym["sysfs_min_freq_hz"] == 177000000
-    assert di_sym["sysfs_max_freq_hz"] == 1200000000 and di_sym["powered_on"] is True
+    check(di_sym["sysfs_cur_freq_hz"] == 355000000 and di_sym["sysfs_min_freq_hz"] == 177000000, 'di_sym["sysfs_cur_freq_hz"] == 355000000 and di_sym["sysfs_min_freq_hz"] == 177000000')
+    check(di_sym["sysfs_max_freq_hz"] == 1200000000 and di_sym["powered_on"] is True, 'di_sym["sysfs_max_freq_hz"] == 1200000000 and di_sym["powered_on"] is True')
 
     # Escaped devfreq symlink (-> /etc/passwd) MUST fail closed (-ELOOP)
     df_esc = df_cls / "npu_esc"
@@ -538,7 +543,7 @@ def main() -> int:
         df_esc.unlink()
     df_esc.symlink_to("/etc/passwd")
     di_esc = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(df_esc), "--json"], env=env, expect_rc=1))
-    assert di_esc["valid"] is False and di_esc["error"] == -40
+    check(di_esc["valid"] is False and di_esc["error"] == -40, 'di_esc["valid"] is False and di_esc["error"] == -40')
 
     # Leaf attribute symlink inside valid devfreq dir MUST fail closed (-ELOOP)
     df_leaf_dir = sr_df / "sys/devices/platform/npu_leaf/devfreq/npu_leaf"
@@ -553,7 +558,7 @@ def main() -> int:
         df_leaf_lnk.unlink()
     df_leaf_lnk.symlink_to("../../devices/platform/npu_leaf/devfreq/npu_leaf")
     di_leaf = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(df_leaf_lnk), "--json"], env=env, expect_rc=1))
-    assert di_leaf["valid"] is False and di_leaf["error"] == -40
+    check(di_leaf["valid"] is False and di_leaf["error"] == -40, 'di_leaf["valid"] is False and di_leaf["error"] == -40')
 
     # Linux devfreq uncapped ULONG_MAX on optional max_freq MUST succeed (max=0), while max_freq symlink -> -ELOOP
     df_ul_dir = sr_df / "sys/devices/platform/npu_ul/devfreq/npu_ul"
@@ -569,53 +574,62 @@ def main() -> int:
         df_ul_lnk.unlink()
     df_ul_lnk.symlink_to("../../devices/platform/npu_ul/devfreq/npu_ul")
     di_ul = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(df_ul_lnk), "--json"], env=env))
-    assert di_ul["sysfs_cur_freq_hz"] == 355000000 and di_ul["sysfs_min_freq_hz"] == 177000000
-    assert di_ul["sysfs_max_freq_hz"] == 0
+    check(di_ul["sysfs_cur_freq_hz"] == 355000000 and di_ul["sysfs_min_freq_hz"] == 177000000, 'di_ul["sysfs_cur_freq_hz"] == 355000000 and di_ul["sysfs_min_freq_hz"] == 177000000')
+    check(di_ul["sysfs_max_freq_hz"] == 0, 'di_ul["sysfs_max_freq_hz"] == 0')
     ul_max.unlink()
     ul_max.symlink_to("/etc/passwd")
     di_ul_bad = json.loads(run_cli(bin_path, ["device-info", "--mock", "--sysfs-root", str(df_ul_lnk), "--json"], env=env, expect_rc=1))
-    assert di_ul_bad["valid"] is False and di_ul_bad["error"] == -40
+    check(di_ul_bad["valid"] is False and di_ul_bad["error"] == -40, 'di_ul_bad["valid"] is False and di_ul_bad["error"] == -40')
 
     # Explicit missing/arbitrary symlink sysfs-root and overlong dev-root must fail closed with JSON
     di_bad = json.loads(run_cli(
         bin_path, ["device-info", "--mock", "--sysfs-root", str(work_dir / "no_such_sysfs"), "--json"],
         env=env, expect_rc=1,
     ))
-    assert di_bad["valid"] is False
+    check(di_bad["valid"] is False, 'di_bad["valid"] is False')
     di_arb = json.loads(run_cli(
         bin_path, ["device-info", "--mock", "--sysfs-root", str(slnk_dir), "--json"],
         env=env, expect_rc=1,
     ))
-    assert di_arb["valid"] is False and di_arb["error"] == -40
+    check(di_arb["valid"] is False and di_arb["error"] == -40, 'di_arb["valid"] is False and di_arb["error"] == -40')
     di_long = json.loads(run_cli(
         bin_path, ["device-info", "--dev-root", "/" + ("a" * 300), "--json"],
         env=env, expect_rc=1,
     ))
-    assert di_long["valid"] is False
+    check(di_long["valid"] is False, 'di_long["valid"] is False')
     scenarios_passed += 1
 
-    # S7: run-mock (built-in 8in/8out & golden .nb file) with overlap + cancel + idle release
+    # S7: run-mock (built-in 8in/8out executable VPMN, non-executable .nb -> -ENOTSUP, executable .nb -> PASS)
     rm1 = json.loads(run_cli(bin_path, [
         "run-mock", "--inputs", "8", "--outputs", "8", "--perf", "max",
         "--overlap-test", "--cancel-test", "--json",
     ], env=env))
-    assert rm1["passed"] is True and rm1["voted_freq_hz"] == 1200000000
-    assert rm1["final_freq_hz"] == 0 and rm1["idle_released"] is True and rm1["open_fds_after"] == 0
-    assert rm1["overlap_rejected"] is True and rm1["cancel_ok"] is True
-    rm2 = json.loads(run_cli(bin_path, [
+    check(rm1["passed"] is True and rm1["voted_freq_hz"] == 1200000000, 'rm1["passed"] is True and rm1["voted_freq_hz"] == 1200000000')
+    check(rm1["final_freq_hz"] == 0 and rm1["idle_released"] is True and rm1["open_fds_after"] == 0, 'rm1["final_freq_hz"] == 0 and rm1["idle_released"] is True and rm1["open_fds_after"] == 0')
+    check(rm1["overlap_rejected"] is True and rm1["cancel_ok"] is True, 'rm1["overlap_rejected"] is True and rm1["cancel_ok"] is True')
+    # Non-executable nbg-synth container MUST Fail-Closed with -ENOTSUP (ALL-P0-17)
+    rm_stub = json.loads(run_cli(bin_path, [
         "run-mock", "--nbg", str(work_dir / "r1_golden_uint8_2c_2in2out.nb"),
+        "--perf", "balanced", "--json",
+    ], env=env, expect_rc=1))
+    check(rm_stub["passed"] is False and rm_stub["error"] == -errno.ENOTSUP, 'rm_stub["passed"] is False and rm_stub["error"] == -errno.ENOTSUP')
+    rm_exec_nb = work_dir / "runmock_exec_v21.nb"
+    rm_exec_nb.write_bytes(build_exec_vpmn_nbg("l3_runmock_v21", cores=2))
+    rm2 = json.loads(run_cli(bin_path, [
+        "run-mock", "--nbg", str(rm_exec_nb),
         "--perf", "balanced", "--overlap-test", "--cancel-test", "--json",
     ], env=env))
-    assert rm2["passed"] is True and rm2["voted_freq_hz"] == 538000000 and rm2["open_fds_after"] == 0
+    check(rm2["passed"] is True and rm2["voted_freq_hz"] == 538000000 and rm2["open_fds_after"] == 0, 'rm2["passed"] is True and rm2["voted_freq_hz"] == 538000000 and rm2["open_fds_after"] == 0')
+    check(rm2["overlap_rejected"] is True and rm2["cancel_ok"] is True, 'rm2["overlap_rejected"] is True and rm2["cancel_ok"] is True')
     scenarios_passed += 1
 
     # S8: nnrt-caps + TIM-VX 203+9 operator query
     nc_ok = json.loads(run_cli(bin_path, ["nnrt-caps", "--op-id", "203", "--json"], env=env))
-    assert nc_ok["hdi_version"] == "2.1" and nc_ok["primary_ops"] == 203 and nc_ok["custom_ops"] == 9
-    assert nc_ok["total_ops"] == 212 and nc_ok["queried_op_supported"] is True
-    assert nc_ok["custom_op_name"] == "CUSTOM_RMSNORM"
+    check(nc_ok["hdi_version"] == "2.1" and nc_ok["primary_ops"] == 203 and nc_ok["custom_ops"] == 9, 'nc_ok["hdi_version"] == "2.1" and nc_ok["primary_ops"] == 203 and nc_ok["custom_ops"] == 9')
+    check(nc_ok["total_ops"] == 212 and nc_ok["queried_op_supported"] is True, 'nc_ok["total_ops"] == 212 and nc_ok["queried_op_supported"] is True')
+    check(nc_ok["custom_op_name"] == "CUSTOM_RMSNORM", 'nc_ok["custom_op_name"] == "CUSTOM_RMSNORM"')
     nc_no = json.loads(run_cli(bin_path, ["nnrt-caps", "--op-id", "212", "--json"], env=env))
-    assert nc_no["queried_op_supported"] is False and nc_no["custom_op_name"] is None
+    check(nc_no["queried_op_supported"] is False and nc_no["custom_op_name"] is None, 'nc_no["queried_op_supported"] is False and nc_no["custom_op_name"] is None')
     scenarios_passed += 1
 
     # S9: sandbox-check allow & deny vectors
@@ -625,7 +639,7 @@ def main() -> int:
         "--work-dir", "/var/cache/aot/work",
         "--output", "/var/cache/aot/work/out.nb", "--json",
     ], env=env))
-    assert sb_ok["compliant"] is True and sb_ok["violation_count"] == 0
+    check(sb_ok["compliant"] is True and sb_ok["violation_count"] == 0, 'sb_ok["compliant"] is True and sb_ok["violation_count"] == 0')
     for extra in (["--mem-mib", "16"], ["--mem-mib", "16384"], ["--mem-mib", "65536"]):
         sb_mem_ok = json.loads(run_cli(bin_path, [
             "sandbox-check", "--compiler", "/opt/aot/vcompiler",
@@ -633,7 +647,7 @@ def main() -> int:
             "--work-dir", "/var/cache/aot/work",
             "--output", "/var/cache/aot/work/out.nb", *extra, "--json",
         ], env=env))
-        assert sb_mem_ok["compliant"] is True and sb_mem_ok["violation_count"] == 0
+        check(sb_mem_ok["compliant"] is True and sb_mem_ok["violation_count"] == 0, 'sb_mem_ok["compliant"] is True and sb_mem_ok["violation_count"] == 0')
     for extra in (["--allow-dev"], ["--allow-net"], ["--uid", "0"], ["--mem-mib", "0"], ["--mem-mib", "15"], ["--mem-mib", "65537"]):
         sb_bad = json.loads(run_cli(bin_path, [
             "sandbox-check", "--compiler", "/opt/aot/vcompiler",
@@ -641,21 +655,21 @@ def main() -> int:
             "--work-dir", "/var/cache/aot/work",
             "--output", "/var/cache/aot/work/out.nb", *extra, "--json",
         ], env=env, expect_rc=1))
-        assert sb_bad["compliant"] is False
+        check(sb_bad["compliant"] is False, 'sb_bad["compliant"] is False')
     sb_sym = json.loads(run_cli(bin_path, [
         "sandbox-check", "--compiler", "/opt/aot/vcompiler",
         "--input", "/opt/aot/model.onnx",
         "--work-dir", str(slnk_dir),
         "--output", str(slnk_dir / "out.nb"), "--check-symlinks", "--json",
     ], env=env, expect_rc=1))
-    assert sb_sym["compliant"] is False
+    check(sb_sym["compliant"] is False, 'sb_sym["compliant"] is False')
     sb_alias = json.loads(run_cli(bin_path, [
         "sandbox-check", "--compiler", "/opt/aot/vcompiler",
         "--input", "/var/cache/aot/work/out.nb",
         "--work-dir", "/var/cache/aot/work",
         "--output", "/var/cache/aot/work/out.nb", "--json",
     ], env=env, expect_rc=1))
-    assert sb_alias["compliant"] is False
+    check(sb_alias["compliant"] is False, 'sb_alias["compliant"] is False')
     scenarios_passed += 1
 
     # S10: run-hw --mock (with --cmd-bundle roundtrip + raw .nb Fail-Closed -ENOTSUP + FORBID_XCRC)
@@ -684,9 +698,9 @@ def main() -> int:
         "--in", str(hw_in0), "--in", str(hw_in1),
         "--out", str(hw_out_bare), "--perf", "4", "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert bare_j["passed"] is False and bare_j["error"] == -errno.ENOTSUP
-    assert "cmd-bundle" in bare_j["message"]
-    assert not hw_out_bare.exists()
+    check(bare_j["passed"] is False and bare_j["error"] == -errno.ENOTSUP, 'bare_j["passed"] is False and bare_j["error"] == -errno.ENOTSUP')
+    check("cmd-bundle" in bare_j["message"], '"cmd-bundle" in bare_j["message"]')
+    check(not hw_out_bare.exists(), 'not hw_out_bare.exists()')
 
     # S10b: XCRC-embedded .nb MUST be rejected by XRING_NPU_NBG_F_FORBID_XCRC (-EBADMSG)
     hw_nb_xcrc = hw_dir / "hw_xcrc.nb"
@@ -699,8 +713,8 @@ def main() -> int:
         "run-hw", "--model", str(hw_nb_xcrc),
         "--in", str(hw_in0), "--out", str(hw_out_bare), "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert xcrc_j["passed"] is False and xcrc_j["error"] == -errno.EBADMSG
-    assert not hw_out_bare.exists()
+    check(xcrc_j["passed"] is False and xcrc_j["error"] == -errno.EBADMSG, 'xcrc_j["passed"] is False and xcrc_j["error"] == -errno.EBADMSG')
+    check(not hw_out_bare.exists(), 'not hw_out_bare.exists()')
 
     # S10c: Input tensor byte size mismatch rejected (-EINVAL)
     hw_in_short = hw_dir / "in_short.bin"
@@ -710,7 +724,7 @@ def main() -> int:
         "--in", str(hw_in_short), "--in", str(hw_in1),
         "--out", str(hw_out_bare), "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert short_j["passed"] is False and short_j["error"] == -errno.EINVAL
+    check(short_j["passed"] is False and short_j["error"] == -errno.EINVAL, 'short_j["passed"] is False and short_j["error"] == -errno.EINVAL')
 
     # S10d: Full 4-phase RPMSG run-hw --mock with Python-synthesized XNCB cmd-bundle
     bundle_p = hw_dir / "linked.xncb"
@@ -720,12 +734,12 @@ def main() -> int:
         "--in", str(hw_in0), "--in", str(hw_in1), "--out", str(hw_out0),
         "--perf", "4", "--mock", "--json",
     ], env=env))
-    assert hw_r1["passed"] is True and hw_r1["mock"] is True
-    assert hw_r1["stream_id"] >= 1 and hw_r1["task_id"] >= 1
-    assert hw_r1["fw_status"] == 0 and hw_r1["hw_time_us"] > 0
-    assert hw_r1["voted_freq_hz"] == 1200000000 and hw_r1["open_fds_after"] == 0
-    assert hw_out0.is_file() and hw_out0.stat().st_size == 32
-    assert sha256_file(hw_out0) == hw_r1["out_sha256"]
+    check(hw_r1["passed"] is True and hw_r1["mock"] is True, 'hw_r1["passed"] is True and hw_r1["mock"] is True')
+    check(hw_r1["stream_id"] >= 1 and hw_r1["task_id"] >= 1, 'hw_r1["stream_id"] >= 1 and hw_r1["task_id"] >= 1')
+    check(hw_r1["fw_status"] == 0 and hw_r1["hw_time_us"] > 0, 'hw_r1["fw_status"] == 0 and hw_r1["hw_time_us"] > 0')
+    check(hw_r1["voted_freq_hz"] == 1200000000 and hw_r1["open_fds_after"] == 0, 'hw_r1["voted_freq_hz"] == 1200000000 and hw_r1["open_fds_after"] == 0')
+    check(hw_out0.is_file() and hw_out0.stat().st_size == 32, 'hw_out0.is_file() and hw_out0.stat().st_size == 32')
+    check(sha256_file(hw_out0) == hw_r1["out_sha256"], 'sha256_file(hw_out0) == hw_r1["out_sha256"]')
 
     # Deterministic repeat + perf=2 OPP check
     hw_out0_r2 = hw_dir / "out0_r2.bin"
@@ -734,8 +748,8 @@ def main() -> int:
         "--in", str(hw_in0), "--in", str(hw_in1), "--out", str(hw_out0_r2),
         "--perf", "2", "--mock", "--json",
     ], env=env))
-    assert hw_r2["passed"] is True and hw_r2["voted_freq_hz"] == 538000000
-    assert hw_r2["out_sha256"] == hw_r1["out_sha256"]
+    check(hw_r2["passed"] is True and hw_r2["voted_freq_hz"] == 538000000, 'hw_r2["passed"] is True and hw_r2["voted_freq_hz"] == 538000000')
+    check(hw_r2["out_sha256"] == hw_r1["out_sha256"], 'hw_r2["out_sha256"] == hw_r1["out_sha256"]')
 
     # Mutating 1 input byte changes output SHA-256 deterministically
     hw_in0_mut = hw_dir / "in0_mut.bin"
@@ -746,7 +760,7 @@ def main() -> int:
         "--in", str(hw_in0_mut), "--in", str(hw_in1), "--out", str(hw_out_mut),
         "--perf", "3", "--mock", "--json",
     ], env=env))
-    assert hw_rm["passed"] is True and hw_rm["out_sha256"] != hw_r1["out_sha256"]
+    check(hw_rm["passed"] is True and hw_rm["out_sha256"] != hw_r1["out_sha256"], 'hw_rm["passed"] is True and hw_rm["out_sha256"] != hw_r1["out_sha256"]')
 
     # Corrupted cmd-bundle CRC rejected (-EBADMSG) and symlink --out rejected
     bad_bundle = bytearray(bundle_p.read_bytes())
@@ -758,8 +772,8 @@ def main() -> int:
         "--in", str(hw_in0), "--in", str(hw_in1), "--out", str(hw_out_bare),
         "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert bad_bj["passed"] is False and bad_bj["error"] == -errno.EBADMSG
-    assert not hw_out_bare.exists()
+    check(bad_bj["passed"] is False and bad_bj["error"] == -errno.EBADMSG, 'bad_bj["passed"] is False and bad_bj["error"] == -errno.EBADMSG')
+    check(not hw_out_bare.exists(), 'not hw_out_bare.exists()')
 
     run_cli(bin_path, [
         "run-hw", "--model", str(hw_nb), "--cmd-bundle", str(bundle_p),
@@ -792,12 +806,12 @@ def main() -> int:
     lj2 = json.loads(run_cli(bin_path, [
         "link-nbg", "--model", str(exec_nb), "--out-bundle", str(v2_r2), "--json",
     ], env=env))
-    assert lj1["passed"] is True and lj2["passed"] is True
-    assert lj1["bundle_version"] == 2 and lj1["core_count"] == 2
-    assert lj1["io_patch_count"] == 2 and lj1["bundle_sha256"] == lj2["bundle_sha256"]
-    assert sha256_file(v2_r1) == sha256_file(v2_r2) == lj1["bundle_sha256"]
-    assert (dump_d / "cmd_mem.bin").is_file() and (dump_d / "init_states.bin").is_file()
-    assert (dump_d / "coeff_hdr.bin").is_file() and (dump_d / "coeff_mem.bin").is_file()
+    check(lj1["passed"] is True and lj2["passed"] is True, 'lj1["passed"] is True and lj2["passed"] is True')
+    check(lj1["bundle_version"] == 2 and lj1["core_count"] == 2, 'lj1["bundle_version"] == 2 and lj1["core_count"] == 2')
+    check(lj1["io_patch_count"] == 2 and lj1["bundle_sha256"] == lj2["bundle_sha256"], 'lj1["io_patch_count"] == 2 and lj1["bundle_sha256"] == lj2["bundle_sha256"]')
+    check(sha256_file(v2_r1) == sha256_file(v2_r2) == lj1["bundle_sha256"], 'sha256_file(v2_r1) == sha256_file(v2_r2) == lj1["bundle_sha256"]')
+    check((dump_d / "cmd_mem.bin").is_file() and (dump_d / "init_states.bin").is_file(), '(dump_d / "cmd_mem.bin").is_file() and (dump_d / "init_states.bin").is_file()')
+    check((dump_d / "coeff_hdr.bin").is_file() and (dump_d / "coeff_mem.bin").is_file(), '(dump_d / "coeff_hdr.bin").is_file() and (dump_d / "coeff_mem.bin").is_file()')
 
     # S11b: Bare executable .nb run-hw --mock (NO --cmd-bundle!) auto-links cleanly, R1 == R2
     lk_out1 = lk_dir / "bare_out1.bin"
@@ -811,15 +825,15 @@ def main() -> int:
         "run-hw", "--model", str(exec_nb), "--in", str(lk_in0),
         "--out", str(lk_out2), "--perf", "2", "--mock", "--json",
     ], env=env))
-    assert ar1["passed"] is True and ar1["linked_auto"] is True
-    assert ar1["fw_status"] == 0 and ar1["open_fds_after"] == 0
-    assert ar1["voted_freq_hz"] == 1200000000 and ar2["voted_freq_hz"] == 538000000
-    assert sha256_file(lk_out1) == sha256_file(lk_out2) == ar1["out_sha256"]
+    check(ar1["passed"] is True and ar1["linked_auto"] is True, 'ar1["passed"] is True and ar1["linked_auto"] is True')
+    check(ar1["fw_status"] == 0 and ar1["open_fds_after"] == 0, 'ar1["fw_status"] == 0 and ar1["open_fds_after"] == 0')
+    check(ar1["voted_freq_hz"] == 1200000000 and ar2["voted_freq_hz"] == 538000000, 'ar1["voted_freq_hz"] == 1200000000 and ar2["voted_freq_hz"] == 538000000')
+    check(sha256_file(lk_out1) == sha256_file(lk_out2) == ar1["out_sha256"], 'sha256_file(lk_out1) == sha256_file(lk_out2) == ar1["out_sha256"]')
     arm = json.loads(run_cli(bin_path, [
         "run-hw", "--model", str(exec_nb), "--in", str(lk_in0_mut),
         "--out", str(lk_out_mut), "--mock", "--json",
     ], env=env))
-    assert arm["passed"] is True and arm["out_sha256"] != ar1["out_sha256"]
+    check(arm["passed"] is True and arm["out_sha256"] != ar1["out_sha256"], 'arm["passed"] is True and arm["out_sha256"] != ar1["out_sha256"]')
 
     # S11c: run-hw --mock with XNCB v2 --cmd-bundle matches bare auto-link output; tamper & mismatch fail closed
     lk_out_v2 = lk_dir / "v2_out.bin"
@@ -827,7 +841,7 @@ def main() -> int:
         "run-hw", "--model", str(exec_nb), "--cmd-bundle", str(v2_r1),
         "--in", str(lk_in0), "--out", str(lk_out_v2), "--mock", "--json",
     ], env=env))
-    assert av2["passed"] is True and av2["out_sha256"] == ar1["out_sha256"]
+    check(av2["passed"] is True and av2["out_sha256"] == ar1["out_sha256"], 'av2["passed"] is True and av2["out_sha256"] == ar1["out_sha256"]')
 
     bad_v2 = bytearray(v2_r1.read_bytes())
     bad_v2[-1] ^= 0x01
@@ -838,13 +852,13 @@ def main() -> int:
         "run-hw", "--model", str(exec_nb), "--cmd-bundle", str(bad_v2_p),
         "--in", str(lk_in0), "--out", str(lk_out_fail), "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert bv2["passed"] is False and bv2["error"] == -errno.EBADMSG and not lk_out_fail.exists()
+    check(bv2["passed"] is False and bv2["error"] == -errno.EBADMSG and not lk_out_fail.exists(), 'bv2["passed"] is False and bv2["error"] == -errno.EBADMSG and not lk_out_fail.exists()')
 
     mm_v2 = json.loads(run_cli(bin_path, [
         "run-hw", "--model", str(exec_nb_other), "--cmd-bundle", str(v2_r1),
         "--in", str(lk_in0), "--out", str(lk_out_fail), "--mock", "--json",
     ], env=env, expect_rc=1))
-    assert mm_v2["passed"] is False and mm_v2["error"] == -errno.EBADMSG and not lk_out_fail.exists()
+    check(mm_v2["passed"] is False and mm_v2["error"] == -errno.EBADMSG and not lk_out_fail.exists(), 'mm_v2["passed"] is False and mm_v2["error"] == -errno.EBADMSG and not lk_out_fail.exists()')
     scenarios_passed += 1
 
     ctypes_rep = None
@@ -858,16 +872,16 @@ def main() -> int:
         rp = Path(args.probe_readonly_nb).resolve()
         if rp.is_file():
             rj = json.loads(run_cli(bin_path, ["nbg-inspect", str(rp), "--json"], env=env))
-            assert rj["valid"] is True and rj["version"] == "0x00010020" and rj["hw_target"] == "0x1000002b"
+            check(rj["valid"] is True and rj["version"] == "0x00010020" and rj["hw_target"] == "0x1000002b", 'rj["valid"] is True and rj["version"] == "0x00010020" and rj["hw_target"] == "0x1000002b"')
             rm_ro = json.loads(run_cli(bin_path, [
                 "run-mock", "--nbg", str(rp), "--overlap-test", "--cancel-test", "--json",
             ], env=env))
-            assert rm_ro["passed"] is True and rm_ro["open_fds_after"] == 0
+            check(rm_ro["passed"] is True and rm_ro["open_fds_after"] == 0, 'rm_ro["passed"] is True and rm_ro["open_fds_after"] == 0')
             lk_ro_p = work_dir / "ro_os4_linked.xncb"
             lk_ro = json.loads(run_cli(bin_path, [
                 "link-nbg", "--model", str(rp), "--out-bundle", str(lk_ro_p), "--json",
             ], env=env))
-            assert lk_ro["passed"] is True and lk_ro["core_count"] >= 1 and lk_ro["io_patch_count"] >= 1
+            check(lk_ro["passed"] is True and lk_ro["core_count"] >= 1 and lk_ro["io_patch_count"] >= 1, 'lk_ro["passed"] is True and lk_ro["core_count"] >= 1 and lk_ro["io_patch_count"] >= 1')
             ro_probe["plain_vpmn_ok"] = True
             ro_probe["plain_link_nbg_ok"] = True
             ro_probe["plain_link_cores"] = lk_ro["core_count"]
@@ -883,7 +897,7 @@ def main() -> int:
         cp = Path(args.probe_cipher_nb).resolve()
         if cp.is_file():
             cj = json.loads(run_cli(bin_path, ["nbg-validate", str(cp), "--json"], env=env, expect_rc=1))
-            assert cj["valid"] is False
+            check(cj["valid"] is False, 'cj["valid"] is False')
             ro_probe["cipher_nb_rejected"] = True
             scenarios_passed += 1
 

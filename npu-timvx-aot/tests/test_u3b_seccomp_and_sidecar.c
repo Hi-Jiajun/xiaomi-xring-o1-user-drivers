@@ -223,11 +223,11 @@ static void test_bpf_vm_aarch64_and_x86(void)
     CHECK(eval_one(post, post_n, XRING_AUDIT_ARCH_AARCH64, 281, 0, 0, 0) ==
           (XRING_SECCOMP_RET_ERRNO | (uint32_t)EPERM), "arm64 POST_EXEC blocks execveat");
 
-    /* All 30 empirically observed qemu-aarch64 Bionic syscalls allowed */
+    /* All empirically observed qemu-aarch64 Bionic + atomic-publish syscalls allowed */
     {
         static const int32_t kObservedArm64[] = {
-            25, 44, 48, 56, 57, 63, 64, 66, 67, 78, 79, 80, 94, 96, 98,
-            113, 120, 123, 132, 134, 135, 169, 172, 174, 178, 215, 233, 278
+            25, 35, 38, 44, 48, 56, 57, 63, 64, 66, 67, 78, 79, 80, 82, 94, 96, 98,
+            113, 120, 123, 132, 134, 135, 169, 172, 174, 178, 215, 233, 276, 278
         };
         for (i = 0u; i < sizeof(kObservedArm64) / sizeof(kObservedArm64[0]); i++) {
             CHECK(eval_one(post, post_n, XRING_AUDIT_ARCH_AARCH64, kObservedArm64[i], 0, 0, 0) ==
@@ -257,6 +257,10 @@ static void test_bpf_vm_aarch64_and_x86(void)
     CHECK(xring_aot_sandbox_op_allowed("fstatfs"), "Bionic linker64 fstatfs allowed");
     CHECK(xring_aot_sandbox_op_allowed("statx"), "statx allowed (matches cBPF)");
     CHECK(xring_aot_sandbox_op_allowed("rseq"), "rseq allowed (matches cBPF)");
+    CHECK(xring_aot_sandbox_op_allowed("fsync"), "fsync allowed for atomic publish");
+    CHECK(xring_aot_sandbox_op_allowed("unlinkat"), "unlinkat allowed for temp cleanup");
+    CHECK(xring_aot_sandbox_op_allowed("renameat"), "renameat allowed for atomic publish");
+    CHECK(xring_aot_sandbox_op_allowed("renameat2"), "renameat2 allowed for atomic publish");
     CHECK(xring_aot_sandbox_op_allowed("rt_sigaction"), "Bionic rt_sigaction allowed");
     CHECK(!xring_aot_sandbox_op_allowed("socket"), "socket forbidden");
     CHECK(!xring_aot_sandbox_op_allowed("execve"), "execve forbidden");
@@ -699,11 +703,70 @@ static void test_vpmn_sidecar_and_launcher_attacks(const char *tmp_dir)
             cfg.env_count = 0u;
             cfg.envp = NULL;
         }
+        /* P1-24: worker --output / -o / XRING_AOT_OUTPUT_PATH divergence rejected; exact match accepted */
+        {
+            char other_nb[640];
+            char good_env_out[700];
+            char bad_env_out[700];
+            const char *args_mismatch[2];
+            const char *args_match[2];
+            const char *args_short_mismatch[2];
+            const char *args_eq_mismatch[1];
+            const char *args_dup[4];
+            const char *args_dangling[1] = { "--output" };
+            const char *env_match[1];
+            const char *env_mismatch[1];
+
+            (void)snprintf(other_nb, sizeof(other_nb), "%s/other.nb", work_dir);
+            (void)snprintf(good_env_out, sizeof(good_env_out), "XRING_AOT_OUTPUT_PATH=%s", nb_v20);
+            (void)snprintf(bad_env_out, sizeof(bad_env_out), "XRING_AOT_OUTPUT_PATH=%s", other_nb);
+            args_mismatch[0] = "--output"; args_mismatch[1] = other_nb;
+            args_match[0] = "--output"; args_match[1] = nb_v20;
+            args_short_mismatch[0] = "-o"; args_short_mismatch[1] = other_nb;
+            args_eq_mismatch[0] = bad_env_out; /* replaced below with --output= */
+            args_dup[0] = "--output"; args_dup[1] = nb_v20; args_dup[2] = "--output"; args_dup[3] = nb_v20;
+            env_match[0] = good_env_out;
+            env_mismatch[0] = bad_env_out;
+
+            cfg.extra_argc = 2u; cfg.extra_argv = args_mismatch;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                  "P1-24 mismatched worker --output rejected");
+            cfg.extra_argc = 2u; cfg.extra_argv = args_short_mismatch;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                  "P1-24 mismatched worker -o rejected");
+            {
+                char eq_arg[700];
+                (void)snprintf(eq_arg, sizeof(eq_arg), "--output=%s", other_nb);
+                args_eq_mismatch[0] = eq_arg;
+                cfg.extra_argc = 1u; cfg.extra_argv = args_eq_mismatch;
+                CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                      "P1-24 mismatched worker --output=path rejected");
+            }
+            cfg.extra_argc = 1u; cfg.extra_argv = args_dangling;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                  "P1-24 dangling worker --output rejected");
+            cfg.extra_argc = 4u; cfg.extra_argv = args_dup;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                  "P1-24 duplicate worker --output rejected");
+            cfg.extra_argc = 2u; cfg.extra_argv = args_match;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == 0,
+                  "P1-24 unified worker --output accepted");
+            cfg.extra_argc = 0u; cfg.extra_argv = NULL;
+
+            cfg.env_count = 1u; cfg.envp = env_mismatch;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -EINVAL,
+                  "P1-24 mismatched XRING_AOT_OUTPUT_PATH env rejected");
+            cfg.env_count = 1u; cfg.envp = env_match;
+            CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == 0,
+                  "P1-24 matching XRING_AOT_OUTPUT_PATH env accepted");
+            cfg.env_count = 0u; cfg.envp = NULL;
+        }
     }
 
-    /* 3. Timeout SIGKILL enforcement test using real /usr/bin/sleep (or /bin/sleep) */
+    /* 3. Timeout SIGKILL + P1-26 Landlock 3-state split + P1-24 stale-artifact rejection */
     {
         const char *sleep_path = (access("/usr/bin/sleep", X_OK) == 0) ? "/usr/bin/sleep" : "/bin/sleep";
+        const char *true_path = (access("/usr/bin/true", X_OK) == 0) ? "/usr/bin/true" : "/bin/true";
         if (access(sleep_path, X_OK) == 0) {
             struct xring_aot_launch_cfg cfg;
             struct xring_aot_launch_result res;
@@ -721,10 +784,12 @@ static void test_vpmn_sidecar_and_launcher_attacks(const char *tmp_dir)
             cfg.validate_vpmn = false;
             cfg.extra_argc = 1u;
             cfg.extra_argv = args;
-            CHECK(xring_aot_launcher_run(&cfg, &res) == -ETIMEDOUT && res.timed_out,
-                  "launcher SIGKILLs hung worker at 1s timeout");
+            CHECK(xring_aot_launcher_run(&cfg, &res) == -ETIMEDOUT && res.timed_out &&
+                  !res.output_fresh &&
+                  (!res.landlock_enforced || res.landlock_abi_available),
+                  "launcher SIGKILLs hung worker at 1s timeout with truthful Landlock ack state");
 
-            /* Landlock setup failure (exit 123 on missing ro_lib_dir) MUST report landlock_enforced=false */
+            /* P1-26: Landlock setup failure (exit 123 on missing ro_lib_dir) MUST report landlock_enforced=false */
             {
                 char miss_ro[640];
                 const char *miss_arr[1];
@@ -734,8 +799,68 @@ static void test_vpmn_sidecar_and_launcher_attacks(const char *tmp_dir)
                 cfg.ro_lib_dirs = miss_arr;
                 CHECK(xring_aot_launcher_run(&cfg, &res) == -ECHILD &&
                       res.exit_code == 123 && !res.landlock_enforced,
-                      "Landlock failure (exit 123) reports landlock_enforced=false");
+                      "P1-26 Landlock failure (exit 123) reports landlock_enforced=false");
+                cfg.ro_lib_dir_count = 0u;
+                cfg.ro_lib_dirs = NULL;
             }
+
+            /* P1-26: Pre-Landlock chdir failure (exit 126) MUST report landlock_enforced=false */
+            {
+                char miss_wd[640];
+                char miss_out[680];
+                (void)snprintf(miss_wd, sizeof(miss_wd), "%s/missing_wd_p1_26", tmp_dir);
+                (void)snprintf(miss_out, sizeof(miss_out), "%s/out.nb", miss_wd);
+                cfg.work_dir = miss_wd;
+                cfg.output_nbg_path = miss_out;
+                CHECK(xring_aot_launcher_run(&cfg, &res) == -ECHILD &&
+                      res.exit_code == 126 && !res.landlock_enforced,
+                      "P1-26 pre-Landlock chdir failure (exit 126) reports landlock_enforced=false");
+                cfg.work_dir = work_dir;
+                cfg.output_nbg_path = nb_v20;
+            }
+        }
+
+        /* P1-24: Pre-existing stale valid .nb MUST NOT pass when worker exits 0 without creating fresh output,
+         * and original pre-existing .nb MUST be preserved intact on disk! */
+        if (access(true_path, X_OK) == 0) {
+            size_t stale_len = 0u;
+            uint8_t *stale_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &stale_len);
+            char stale_nb[640];
+            char stale_sc[660];
+            struct xring_aot_launch_cfg cfg;
+            struct xring_aot_launch_result res;
+            uint8_t *after_buf = NULL;
+            size_t after_len = 0u;
+
+            CHECK(stale_buf != NULL, "build stale VPMN sample");
+            (void)snprintf(stale_nb, sizeof(stale_nb), "%s/stale_preexisting.nb", work_dir);
+            (void)snprintf(stale_sc, sizeof(stale_sc), "%s.sha256", stale_nb);
+            (void)unlink(stale_nb);
+            (void)unlink(stale_sc);
+            CHECK(xring_aot_write_file_atomic(stale_nb, stale_buf, stale_len) == 0,
+                  "plant pre-existing valid VPMN artifact");
+
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.worker_bin_path = true_path;
+            cfg.work_dir = work_dir;
+            cfg.output_nbg_path = stale_nb;
+            cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+            cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+            cfg.timeout_sec = 5u;
+            cfg.mem_limit_mib = 256u;
+            cfg.check_fs_symlinks = false;
+            cfg.enforce_seccomp = true;
+            cfg.validate_vpmn = true;
+            CHECK(xring_aot_launcher_run(&cfg, &res) == -ENOENT &&
+                  res.exit_code == 0 && !res.output_fresh && !res.vpmn_valid && !res.sidecar_written,
+                  "P1-24 worker exiting 0 without fresh output rejected despite stale .nb");
+            CHECK(access(stale_sc, F_OK) != 0, "P1-24 rejected stale run writes no sidecar");
+            CHECK(xring_aot_read_file_safe(stale_nb, 1024u * 1024u, &after_buf, &after_len) == 0 &&
+                  after_len == stale_len && memcmp(after_buf, stale_buf, stale_len) == 0,
+                  "P1-24/25 pre-existing valid .nb preserved intact after failed run");
+            free(after_buf);
+            free(stale_buf);
+            (void)unlink(stale_nb);
         }
     }
     (void)unlink(sym_dir);
@@ -844,15 +969,1019 @@ static void test_tsan_concurrency(void)
     }
 }
 
+static unsigned g_zero_write_calls = 0u;
+static ssize_t mock_write_returns_zero(int fd, const void *buf, size_t n)
+{
+    (void)fd; (void)buf; (void)n;
+    g_zero_write_calls++;
+    return 0;
+}
+
+static unsigned g_short_write_step = 0u;
+static ssize_t mock_write_eintr_and_short(int fd, const void *buf, size_t n)
+{
+    g_short_write_step++;
+    if (g_short_write_step == 1u) {
+        errno = EINTR;
+        return -1;
+    }
+    return write(fd, buf, (n > 3u) ? 3u : n);
+}
+
+static void test_p1_25_atomic_write_and_zero_progress(const char *tmp_dir)
+{
+    static const uint8_t kPayload[16] = "P1_25_ATOMIC_OK";
+    static const uint8_t kOldData[16] = "OLD_KEEP_INTACT";
+    char dirp[512], target[600], sym_target[600], dir_target[600];
+    int pfd[2] = { -1, -1 };
+    uint8_t got[16];
+    uint8_t *disk = NULL;
+    size_t disk_len = 0u;
+
+    /* 1. write() == 0 MUST fail immediately with -EIO (no infinite loop) */
+    g_zero_write_calls = 0u;
+    CHECK(xring_aot_write_all_with_fn(1, kPayload, sizeof(kPayload), mock_write_returns_zero) == -EIO &&
+          g_zero_write_calls == 1u,
+          "P1-25 write()==0 returns -EIO on first zero-progress write");
+
+    /* 2. EINTR + short-write loop completes byte-for-byte */
+    CHECK(pipe(pfd) == 0, "P1-25 create pipe for short-write test");
+    if (pfd[0] >= 0 && pfd[1] >= 0) {
+        g_short_write_step = 0u;
+        CHECK(xring_aot_write_all_with_fn(pfd[1], kPayload, sizeof(kPayload),
+                                          mock_write_eintr_and_short) == 0,
+              "P1-25 short-write + EINTR completes cleanly");
+        memset(got, 0, sizeof(got));
+        CHECK(read(pfd[0], got, sizeof(got)) == (ssize_t)sizeof(got) &&
+              memcmp(got, kPayload, sizeof(got)) == 0,
+              "P1-25 short-write payload intact");
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+
+    /* 3. Atomic publish preserves existing target on failure (symlink/dir/unwritable) */
+    (void)snprintf(dirp, sizeof(dirp), "%s/p1_25_atomic", tmp_dir);
+    (void)mkdir(tmp_dir, 0755);
+    (void)mkdir(dirp, 0755);
+    (void)snprintf(target, sizeof(target), "%s/model.nb", dirp);
+    (void)snprintf(sym_target, sizeof(sym_target), "%s/sym.nb", dirp);
+    (void)snprintf(dir_target, sizeof(dir_target), "%s/subdir.nb", dirp);
+    (void)unlink(target);
+    (void)unlink(sym_target);
+    (void)rmdir(dir_target);
+
+    CHECK(xring_aot_write_file_atomic(target, kOldData, sizeof(kOldData)) == 0,
+          "P1-25 initial atomic write succeeds");
+    CHECK(symlink(target, sym_target) == 0, "P1-25 create target symlink");
+    CHECK(xring_aot_write_file_atomic(sym_target, kPayload, sizeof(kPayload)) == -ELOOP,
+          "P1-25 atomic write rejects symlink target");
+    CHECK(mkdir(dir_target, 0755) == 0, "P1-25 create directory at target path");
+    CHECK(xring_aot_write_file_atomic(dir_target, kPayload, sizeof(kPayload)) == -EINVAL,
+          "P1-25 atomic write rejects directory target");
+
+    /* Unwritable directory preserves pre-existing target file (non-root) */
+    if (geteuid() != 0) {
+        CHECK(chmod(dirp, 0555) == 0, "P1-25 set dir read-only");
+        CHECK(xring_aot_write_file_atomic(target, kPayload, sizeof(kPayload)) == -EACCES,
+              "P1-25 atomic write in RO dir fails with -EACCES");
+        CHECK(chmod(dirp, 0755) == 0, "P1-25 restore dir writable");
+        CHECK(xring_aot_read_file_safe(target, 1024u, &disk, &disk_len) == 0 &&
+              disk_len == sizeof(kOldData) && memcmp(disk, kOldData, sizeof(kOldData)) == 0,
+              "P1-25 existing target preserved untouched after failed publish");
+        free(disk);
+        disk = NULL;
+    }
+
+    /* Atomic overwrite succeeds and leaves zero temp artifacts */
+    CHECK(xring_aot_write_file_atomic(target, kPayload, sizeof(kPayload)) == 0,
+          "P1-25 atomic overwrite succeeds");
+    CHECK(xring_aot_read_file_safe(target, 1024u, &disk, &disk_len) == 0 &&
+          disk_len == sizeof(kPayload) && memcmp(disk, kPayload, sizeof(kPayload)) == 0,
+          "P1-25 overwritten content verified");
+    free(disk);
+
+    (void)unlink(sym_target);
+    (void)rmdir(dir_target);
+    (void)unlink(target);
+    (void)rmdir(dirp);
+}
+
+struct b4_reader_ctx {
+    const char    *target_path;
+    const uint8_t *expected_buf;
+    size_t         expected_len;
+    int            stop;
+    uint64_t       reads_ok;
+    uint64_t       enoent_hits;
+    uint64_t       corrupt_hits;
+};
+
+static void *b4_continuous_reader_fn(void *arg)
+{
+    struct b4_reader_ctx *ctx = (struct b4_reader_ctx *)arg;
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        uint8_t *buf = NULL;
+        size_t len = 0u;
+        int rc = xring_aot_read_file_safe(ctx->target_path, 1024u * 1024u, &buf, &len);
+        if (rc == -ENOENT) {
+            ctx->enoent_hits++;
+        } else if (rc != 0 || len != ctx->expected_len ||
+                   memcmp(buf, ctx->expected_buf, ctx->expected_len) != 0) {
+            ctx->corrupt_hits++;
+        } else {
+            ctx->reads_ok++;
+        }
+        free(buf);
+    }
+    return NULL;
+}
+
+struct b4_ro_trigger_ctx {
+    const char *dir_path;
+    const char *target_path;
+    int         stop;
+    int         saw_stage;
+    int         target_intact_when_staged;
+    int         chmod_done;
+};
+
+static bool dir_has_stage_file(const char *dir_path)
+{
+    DIR *dp = opendir(dir_path);
+    struct dirent *de;
+    bool found = false;
+
+    if (!dp)
+        return false;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, ".xring_aot_stage.", 17u) == 0) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+static void clean_leftover_stage_files(const char *dir_path)
+{
+    DIR *dp = opendir(dir_path);
+    struct dirent *de;
+
+    if (!dp)
+        return;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, ".xring_aot_stage.", 17u) == 0) {
+            char p[768];
+            if (snprintf(p, sizeof(p), "%s/%s", dir_path, de->d_name) < (int)sizeof(p))
+                (void)unlink(p);
+        }
+    }
+    closedir(dp);
+}
+
+static void *b4_ro_trigger_fn(void *arg)
+{
+    struct b4_ro_trigger_ctx *ctx = (struct b4_ro_trigger_ctx *)arg;
+    struct timespec slp = { 0, 5L * 1000000L };
+
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        if (dir_has_stage_file(ctx->dir_path)) {
+            struct stat st;
+            ctx->saw_stage = 1;
+            if (stat(ctx->target_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+                ctx->target_intact_when_staged = 1;
+            if (chmod(ctx->dir_path, 0555) == 0)
+                ctx->chmod_done = 1;
+            return NULL;
+        }
+        (void)nanosleep(&slp, NULL);
+    }
+    return NULL;
+}
+
+struct b4_conc_worker_ctx {
+    const char *worker_path;
+    const char *work_dir;
+    const char *target_path;
+    int         rc;
+    int         cleanup_rc;
+    bool        output_fresh;
+};
+
+static void *b4_concurrent_launcher_fn(void *arg)
+{
+    struct b4_conc_worker_ctx *ctx = (struct b4_conc_worker_ctx *)arg;
+    struct xring_aot_launch_cfg cfg;
+    struct xring_aot_launch_result res;
+    const char *args[1] = { "0.05" };
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.worker_bin_path = ctx->worker_path;
+    cfg.work_dir = ctx->work_dir;
+    cfg.output_nbg_path = ctx->target_path;
+    cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+    cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+    cfg.timeout_sec = 5u;
+    cfg.mem_limit_mib = 256u;
+    cfg.check_fs_symlinks = false;
+    cfg.enforce_seccomp = true;
+    cfg.validate_vpmn = false;
+    cfg.extra_argc = 1u;
+    cfg.extra_argv = args;
+
+    ctx->rc = xring_aot_launcher_run(&cfg, &res);
+    ctx->cleanup_rc = res.cleanup_rc;
+    ctx->output_fresh = res.output_fresh;
+    return NULL;
+}
+
+static void test_b4_stage_isolation_and_cleanup(const char *tmp_dir)
+{
+    const char *sleep_path = (access("/usr/bin/sleep", X_OK) == 0) ? "/usr/bin/sleep" : "/bin/sleep";
+    char b4_dir[512];
+    char target_nb[640];
+    size_t old_len = 0u;
+    uint8_t *old_buf = NULL;
+    uint8_t *after_buf = NULL;
+    size_t after_len = 0u;
+
+    if (access(sleep_path, X_OK) != 0)
+        return;
+
+    (void)mkdir(tmp_dir, 0755);
+    (void)snprintf(b4_dir, sizeof(b4_dir), "%s/b4_stage_ut", tmp_dir);
+    (void)mkdir(b4_dir, 0755);
+    (void)snprintf(target_nb, sizeof(target_nb), "%s/official_target.nb", b4_dir);
+    (void)unlink(target_nb);
+    clean_leftover_stage_files(b4_dir);
+
+    old_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &old_len);
+    CHECK(old_buf != NULL, "B4 build pre-existing VPMN target");
+    CHECK(xring_aot_write_file_atomic(target_nb, old_buf, old_len) == 0,
+          "B4 plant pre-existing official target");
+
+    /* 1. Concurrent launches targeting same official output: zero disappearance window & zero leftover stages */
+    {
+        struct b4_reader_ctx rctx;
+        struct b4_conc_worker_ctx wctx[3];
+        pthread_t rtid;
+        pthread_t wtid[3];
+        int i;
+
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.target_path = target_nb;
+        rctx.expected_buf = old_buf;
+        rctx.expected_len = old_len;
+        CHECK(pthread_create(&rtid, NULL, b4_continuous_reader_fn, &rctx) == 0,
+              "B4 start continuous reader thread");
+        for (i = 0; i < 3; i++) {
+            memset(&wctx[i], 0, sizeof(wctx[i]));
+            wctx[i].worker_path = sleep_path;
+            wctx[i].work_dir = b4_dir;
+            wctx[i].target_path = target_nb;
+            CHECK(pthread_create(&wtid[i], NULL, b4_concurrent_launcher_fn, &wctx[i]) == 0,
+                  "B4 start concurrent launcher thread");
+        }
+        for (i = 0; i < 3; i++) {
+            CHECK(pthread_join(wtid[i], NULL) == 0, "B4 join concurrent launcher thread");
+            CHECK(wctx[i].rc == -ENOENT && wctx[i].cleanup_rc == 0 && !wctx[i].output_fresh,
+                  "B4 concurrent noop run rejected with -ENOENT and clean stage unlink");
+        }
+        __atomic_store_n(&rctx.stop, 1, __ATOMIC_RELEASE);
+        CHECK(pthread_join(rtid, NULL) == 0, "B4 join continuous reader thread");
+        CHECK(rctx.reads_ok > 0u && rctx.enoent_hits == 0u && rctx.corrupt_hits == 0u,
+              "B4 official target NEVER disappeared or corrupted during concurrent runs");
+        CHECK(!dir_has_stage_file(b4_dir), "B4 zero leftover staged files after concurrent runs");
+    }
+
+    /* 2. Non-root cleanup error propagation: RO parent dir during worker run -> cleanup_rc == -EACCES */
+    if (geteuid() != 0) {
+        struct b4_ro_trigger_ctx tctx;
+        struct xring_aot_launch_cfg cfg;
+        struct xring_aot_launch_result res;
+        const char *args[1] = { "0.25" };
+        pthread_t ttid;
+        int rc;
+
+        memset(&tctx, 0, sizeof(tctx));
+        tctx.dir_path = b4_dir;
+        tctx.target_path = target_nb;
+        CHECK(pthread_create(&ttid, NULL, b4_ro_trigger_fn, &tctx) == 0,
+              "B4 start RO dir trigger thread");
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.worker_bin_path = sleep_path;
+        cfg.work_dir = b4_dir;
+        cfg.output_nbg_path = target_nb;
+        cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+        cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+        cfg.timeout_sec = 5u;
+        cfg.mem_limit_mib = 256u;
+        cfg.check_fs_symlinks = false;
+        cfg.enforce_seccomp = true;
+        cfg.validate_vpmn = false;
+        cfg.extra_argc = 1u;
+        cfg.extra_argv = args;
+
+        rc = xring_aot_launcher_run(&cfg, &res);
+        __atomic_store_n(&tctx.stop, 1, __ATOMIC_RELEASE);
+        CHECK(pthread_join(ttid, NULL) == 0, "B4 join RO dir trigger thread");
+        CHECK(chmod(b4_dir, 0755) == 0, "B4 restore work dir writable");
+
+        CHECK(tctx.saw_stage == 1 && tctx.target_intact_when_staged == 1 && tctx.chmod_done == 1,
+              "B4 official target remained intact on disk while staged temp existed");
+        CHECK(rc == -ENOENT && res.cleanup_rc == -EACCES &&
+              strstr(res.error_detail, "cleanup_rc=-13") != NULL,
+              "B4 cleanup unlinkat failure (-EACCES) propagated in result and error_detail");
+        CHECK(xring_aot_read_file_safe(target_nb, 1024u * 1024u, &after_buf, &after_len) == 0 &&
+              after_len == old_len && memcmp(after_buf, old_buf, old_len) == 0,
+              "B4 official target preserved byte-for-byte after cleanup failure");
+        free(after_buf);
+        clean_leftover_stage_files(b4_dir);
+    }
+
+    free(old_buf);
+    (void)unlink(target_nb);
+    (void)rmdir(b4_dir);
+}
+
+static bool has_suffix(const char *s, const char *suf)
+{
+    size_t sl, fl;
+
+    if (!s || !suf)
+        return false;
+    sl = strlen(s);
+    fl = strlen(suf);
+    return sl >= fl && memcmp(s + sl - fl, suf, fl) == 0;
+}
+
+static int write_raw_file_plain(const char *path, const uint8_t *data, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    size_t off = 0u;
+
+    if (fd < 0)
+        return -errno;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        if (w == 0) {
+            close(fd);
+            return -EIO;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0)
+        return -errno;
+    return 0;
+}
+
+static void test_b4_sidecar_name_limit_preserves_old(const char *tmp_dir, const char *worker_bin)
+{
+    char dirp[512];
+    char nb_174_base[180];
+    char nb_174_path[768];
+    char sc_181_path[780];
+    char nb_173_base[180];
+    char nb_173_path[768];
+    char sc_180_path[780];
+    char sc_explicit_181[780];
+    char err[160];
+    size_t old_len = 0u;
+    uint8_t *old_buf = NULL;
+    uint8_t *disk = NULL;
+    size_t disk_len = 0u;
+    static const char kOldSidecar[] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  old_keep_174.nb\n";
+    struct xring_aot_launch_cfg cfg;
+    struct xring_aot_launch_result res;
+    const char *wargs[2];
+    int rc;
+
+    CHECK(worker_bin != NULL && access(worker_bin, X_OK) == 0,
+          "B4-174 mock worker binary exists and is executable");
+    if (!worker_bin || access(worker_bin, X_OK) != 0)
+        return;
+
+    (void)mkdir(tmp_dir, 0755);
+    (void)snprintf(dirp, sizeof(dirp), "%s/b4_namelen_ut", tmp_dir);
+    (void)mkdir(dirp, 0755);
+    clean_leftover_stage_files(dirp);
+
+    /* Exact 174-byte .nb basename -> default .sha256 basename is 181 bytes (> 180 cap). */
+    memset(nb_174_base, 'm', 171u);
+    memcpy(nb_174_base + 171u, ".nb", 4u);
+    CHECK(strlen(nb_174_base) == 174u, "B4-174 construct exact 174-byte .nb basename");
+
+    (void)snprintf(nb_174_path, sizeof(nb_174_path), "%s/%s", dirp, nb_174_base);
+    (void)snprintf(sc_181_path, sizeof(sc_181_path), "%s.sha256", nb_174_path);
+    (void)unlink(nb_174_path);
+    (void)unlink(sc_181_path);
+
+    old_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &old_len);
+    CHECK(old_buf != NULL, "B4-174 synthesize pre-existing valid VPMN");
+    memcpy(old_buf + 0x00Cu, "old_174_keep\0\0", 14u);
+    CHECK(xring_aot_write_file_atomic(nb_174_path, old_buf, old_len) == 0,
+          "B4-174 plant pre-existing 174-byte .nb");
+    CHECK(write_raw_file_plain(sc_181_path, (const uint8_t *)kOldSidecar,
+                               sizeof(kOldSidecar) - 1u) == 0,
+          "B4-174 plant pre-existing 181-byte .sha256");
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.worker_bin_path = worker_bin;
+    cfg.work_dir = dirp;
+    cfg.output_nbg_path = nb_174_path;
+    cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+    cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+    cfg.timeout_sec = 5u;
+    cfg.mem_limit_mib = 256u;
+    cfg.check_fs_symlinks = false;
+    cfg.enforce_seccomp = true;
+    cfg.validate_vpmn = true;
+    wargs[0] = nb_174_path;
+    wargs[1] = "new_174_must_not_publish";
+    cfg.extra_argc = 2u;
+    cfg.extra_argv = wargs;
+
+    CHECK(xring_aot_launch_audit(&cfg, err, sizeof(err)) == -ENAMETOOLONG,
+          "B4-174 launch_audit rejects 174-byte .nb + 181-byte default .sha256 with -ENAMETOOLONG");
+
+    rc = xring_aot_launcher_run(&cfg, &res);
+    CHECK(rc == -ENAMETOOLONG && !res.output_fresh && !res.vpmn_valid &&
+          !res.sidecar_written && res.cleanup_rc == 0,
+          "B4-174 launcher_run returns -ENAMETOOLONG without publishing .nb");
+
+    CHECK(xring_aot_read_file_safe(nb_174_path, 1024u * 1024u, &disk, &disk_len) == 0 &&
+          disk_len == old_len && memcmp(disk, old_buf, old_len) == 0,
+          "B4-174 old 174-byte .nb preserved byte-for-byte");
+    free(disk);
+    disk = NULL;
+
+    CHECK(xring_aot_read_file_safe(sc_181_path, 4096u, &disk, &disk_len) == 0 &&
+          disk_len == sizeof(kOldSidecar) - 1u &&
+          memcmp(disk, kOldSidecar, sizeof(kOldSidecar) - 1u) == 0,
+          "B4-174 old 181-byte .sha256 preserved byte-for-byte");
+    free(disk);
+    disk = NULL;
+    CHECK(!dir_has_stage_file(dirp), "B4-174 zero leftover stage files");
+
+    /* Explicit 181-byte sidecar path also rejected pre-publish with -ENAMETOOLONG. */
+    (void)snprintf(sc_explicit_181, sizeof(sc_explicit_181), "%s/%s.sha256", dirp, nb_174_base);
+    cfg.sidecar_sha256_path = sc_explicit_181;
+    CHECK(xring_aot_launcher_run(&cfg, &res) == -ENAMETOOLONG && !res.output_fresh,
+          "B4-174 explicit 181-byte sidecar path rejected with -ENAMETOOLONG");
+    cfg.sidecar_sha256_path = NULL;
+
+    /* Boundary positive: 173-byte .nb -> 180-byte .sha256 succeeds and verifies cleanly. */
+    memset(nb_173_base, 'k', 170u);
+    memcpy(nb_173_base + 170u, ".nb", 4u);
+    CHECK(strlen(nb_173_base) == 173u, "B4-173 construct exact 173-byte .nb basename");
+    (void)snprintf(nb_173_path, sizeof(nb_173_path), "%s/%s", dirp, nb_173_base);
+    (void)snprintf(sc_180_path, sizeof(sc_180_path), "%s.sha256", nb_173_path);
+    (void)unlink(nb_173_path);
+    (void)unlink(sc_180_path);
+    cfg.output_nbg_path = nb_173_path;
+    wargs[0] = nb_173_path;
+    wargs[1] = "ok_173_boundary";
+    rc = xring_aot_launcher_run(&cfg, &res);
+    CHECK(rc == 0 && res.output_fresh && res.vpmn_valid && res.sidecar_written && res.cleanup_rc == 0,
+          "B4-173 exact 180-byte default .sha256 boundary publishes cleanly");
+    {
+        struct xring_aot_nbg_summary sum;
+        CHECK(xring_aot_nbg_verify_sidecar(nb_173_path, sc_180_path, 0u, &sum) == 0 &&
+              strcmp(sum.network_name, "ok_173_boundary") == 0,
+              "B4-173 published .nb and 180-byte .sha256 verify cleanly");
+    }
+    CHECK(!dir_has_stage_file(dirp), "B4-173 zero leftover stage files");
+
+    free(old_buf);
+    (void)unlink(nb_174_path);
+    (void)unlink(sc_181_path);
+    (void)unlink(nb_173_path);
+    (void)unlink(sc_180_path);
+    (void)rmdir(dirp);
+}
+
+struct b4_rb_reader_ctx {
+    const char    *target_path;
+    size_t         expected_len;
+    const uint8_t *old_buf;
+    const uint8_t *new_buf;
+    int            stop;
+    uint64_t       reads_ok;
+    uint64_t       enoent_hits;
+    uint64_t       corrupt_hits;
+};
+
+static void *b4_rollback_reader_fn(void *arg)
+{
+    struct b4_rb_reader_ctx *ctx = (struct b4_rb_reader_ctx *)arg;
+
+    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+        uint8_t *buf = NULL;
+        size_t len = 0u;
+        int rc = xring_aot_read_file_safe(ctx->target_path, 1024u * 1024u, &buf, &len);
+        if (rc == -ENOENT) {
+            ctx->enoent_hits++;
+        } else if (rc != 0 || len != ctx->expected_len ||
+                   (memcmp(buf, ctx->old_buf, ctx->expected_len) != 0 &&
+                    (!ctx->new_buf || memcmp(buf, ctx->new_buf, ctx->expected_len) != 0))) {
+            ctx->corrupt_hits++;
+        } else {
+            __atomic_fetch_add(&ctx->reads_ok, 1u, __ATOMIC_RELAXED);
+        }
+        free(buf);
+    }
+    return NULL;
+}
+
+struct b4_rollback_inj_ctx {
+    const char *nb_base;
+    const char *sc_base;
+    int         fail_sc_rename_errno;
+    int         fail_sc_unlink_errno;
+    int         fail_bak_unlink_errno;
+    int         linkat_calls;
+    int         nb_rename_ok;
+    int         sc_rename_fail;
+    int         rb_rename_ok;
+    int         rb_unlink_ok;
+    int         bak_unlink_calls;
+};
+
+static int inj_linkat_cb(int olddirfd, const char *oldpath,
+                         int newdirfd, const char *newpath, int flags, void *user)
+{
+    struct b4_rollback_inj_ctx *ctx = (struct b4_rollback_inj_ctx *)user;
+    ctx->linkat_calls++;
+    return linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
+static int inj_renameat_cb(int olddirfd, const char *oldpath,
+                           int newdirfd, const char *newpath, void *user)
+{
+    struct b4_rollback_inj_ctx *ctx = (struct b4_rollback_inj_ctx *)user;
+
+    if (ctx->fail_sc_rename_errno != 0 &&
+        has_suffix(oldpath, ".sha256") &&
+        strcmp(newpath, ctx->sc_base) == 0) {
+        ctx->sc_rename_fail++;
+        errno = ctx->fail_sc_rename_errno;
+        return -1;
+    }
+    if (renameat(olddirfd, oldpath, newdirfd, newpath) != 0)
+        return -1;
+    if (has_suffix(oldpath, ".nb") && strcmp(newpath, ctx->nb_base) == 0)
+        ctx->nb_rename_ok++;
+    else if (has_suffix(oldpath, ".bak") && strcmp(newpath, ctx->nb_base) == 0)
+        ctx->rb_rename_ok++;
+    return 0;
+}
+
+static int inj_unlinkat_cb(int dirfd, const char *path, int flags, void *user)
+{
+    struct b4_rollback_inj_ctx *ctx = (struct b4_rollback_inj_ctx *)user;
+
+    if (ctx->fail_sc_unlink_errno != 0 && has_suffix(path, ".sha256")) {
+        errno = ctx->fail_sc_unlink_errno;
+        return -1;
+    }
+    if (has_suffix(path, ".bak")) {
+        ctx->bak_unlink_calls++;
+        if (ctx->fail_bak_unlink_errno != 0) {
+            errno = ctx->fail_bak_unlink_errno;
+            return -1;
+        }
+    }
+    if (unlinkat(dirfd, path, flags) != 0)
+        return -1;
+    if (strcmp(path, ctx->nb_base) == 0)
+        ctx->rb_unlink_ok++;
+    return 0;
+}
+
+static void test_b4_sidecar_rename_fail_rollback(const char *tmp_dir, const char *worker_bin)
+{
+    char dirp[512];
+    char nb_path[640];
+    char sc_path[660];
+    char fresh_nb[640];
+    char fresh_sc[660];
+    size_t old_len = 0u;
+    size_t new_len = 0u;
+    uint8_t *old_buf = NULL;
+    uint8_t *new_buf = NULL;
+    uint8_t *old_sc = NULL;
+    size_t old_sc_len = 0u;
+    uint8_t *disk = NULL;
+    size_t disk_len = 0u;
+    struct stat old_st, after_st;
+    struct xring_aot_nbg_summary sum;
+    struct xring_aot_launch_cfg cfg;
+    struct xring_aot_launch_result res;
+    struct xring_aot_fs_ops ops;
+    struct b4_rollback_inj_ctx ictx;
+    const char *wargs[2];
+    int rc;
+
+    CHECK(worker_bin != NULL && access(worker_bin, X_OK) == 0,
+          "B4-RB mock worker binary exists");
+    if (!worker_bin || access(worker_bin, X_OK) != 0)
+        return;
+
+    (void)mkdir(tmp_dir, 0755);
+    (void)snprintf(dirp, sizeof(dirp), "%s/b4_rollback_ut", tmp_dir);
+    (void)mkdir(dirp, 0755);
+    clean_leftover_stage_files(dirp);
+    (void)snprintf(nb_path, sizeof(nb_path), "%s/rollback_target.nb", dirp);
+    (void)snprintf(sc_path, sizeof(sc_path), "%s/rollback_target.nb.sha256", dirp);
+    (void)unlink(nb_path);
+    (void)unlink(sc_path);
+
+    old_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &old_len);
+    new_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &new_len);
+    CHECK(old_buf != NULL && new_buf != NULL && old_len == new_len, "B4-RB build old/new VPMN");
+    memset(old_buf + 0x00Cu, 0, 64u);
+    memcpy(old_buf + 0x00Cu, "old_v1_rollback", 15u);
+    memset(new_buf + 0x00Cu, 0, 64u);
+    memcpy(new_buf + 0x00Cu, "new_v2_rollback", 15u);
+    new_buf[new_len - 64u] = 0x5Au; /* match test_b4_mock_worker lcd[0] */
+
+    CHECK(xring_aot_write_file_atomic(nb_path, old_buf, old_len) == 0, "B4-RB plant old .nb");
+    CHECK(xring_aot_nbg_seal_sidecar(nb_path, sc_path, 0u, &sum) == 0, "B4-RB seal old sidecar");
+    CHECK(stat(nb_path, &old_st) == 0, "B4-RB stat old .nb inode");
+    CHECK(xring_aot_read_file_safe(sc_path, 4096u, &old_sc, &old_sc_len) == 0, "B4-RB read old sidecar");
+
+    /* 2a. .nb renameat succeeds, sidecar renameat fails (-EIO) -> atomic zero-gap rollback via hardlink backup */
+    {
+        struct b4_rb_reader_ctx rctx;
+        pthread_t rtid;
+
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.target_path = nb_path;
+        rctx.expected_len = old_len;
+        rctx.old_buf = old_buf;
+        rctx.new_buf = new_buf;
+        CHECK(pthread_create(&rtid, NULL, b4_rollback_reader_fn, &rctx) == 0,
+              "B4-RB start concurrent zero-gap reader");
+        {
+            struct timespec slp = { 0, 1L * 1000000L };
+            int wait_i;
+            for (wait_i = 0; wait_i < 200 && __atomic_load_n(&rctx.reads_ok, __ATOMIC_RELAXED) == 0u; wait_i++)
+                (void)nanosleep(&slp, NULL);
+        }
+
+        memset(&ictx, 0, sizeof(ictx));
+        ictx.nb_base = "rollback_target.nb";
+        ictx.sc_base = "rollback_target.nb.sha256";
+        ictx.fail_sc_rename_errno = EIO;
+
+        memset(&ops, 0, sizeof(ops));
+        ops.user = &ictx;
+        ops.linkat_fn = inj_linkat_cb;
+        ops.renameat_fn = inj_renameat_cb;
+        ops.unlinkat_fn = inj_unlinkat_cb;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.worker_bin_path = worker_bin;
+        cfg.work_dir = dirp;
+        cfg.output_nbg_path = nb_path;
+        cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+        cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+        cfg.timeout_sec = 5u;
+        cfg.mem_limit_mib = 256u;
+        cfg.check_fs_symlinks = false;
+        cfg.enforce_seccomp = true;
+        cfg.validate_vpmn = true;
+        wargs[0] = nb_path;
+        wargs[1] = "new_v2_rollback";
+        cfg.extra_argc = 2u;
+        cfg.extra_argv = wargs;
+
+        rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+
+        __atomic_store_n(&rctx.stop, 1, __ATOMIC_RELEASE);
+        CHECK(pthread_join(rtid, NULL) == 0, "B4-RB join concurrent reader");
+        CHECK(rctx.reads_ok > 0u && rctx.enoent_hits == 0u && rctx.corrupt_hits == 0u,
+              "B4-RB zero ENOENT and zero corruption observed across publish+rollback");
+        CHECK(rc == -EIO && res.cleanup_rc == 0 && !res.output_fresh &&
+              !res.vpmn_valid && !res.sidecar_written,
+              "B4-RB sidecar renameat failure returns -EIO with clean rollback");
+        CHECK(ictx.linkat_calls == 1 && ictx.nb_rename_ok == 1 &&
+              ictx.sc_rename_fail == 1 && ictx.rb_rename_ok == 1,
+              "B4-RB exact sequence: linkat backup -> .nb renameat -> .sha256 fail -> backup renameat restore");
+        CHECK(stat(nb_path, &after_st) == 0 &&
+              after_st.st_dev == old_st.st_dev && after_st.st_ino == old_st.st_ino,
+              "B4-RB original .nb inode atomically restored from hardlink backup");
+        CHECK(xring_aot_read_file_safe(nb_path, 1024u * 1024u, &disk, &disk_len) == 0 &&
+              disk_len == old_len && memcmp(disk, old_buf, old_len) == 0,
+              "B4-RB restored .nb is byte-for-byte identical to pre-existing target");
+        free(disk);
+        disk = NULL;
+        CHECK(xring_aot_read_file_safe(sc_path, 4096u, &disk, &disk_len) == 0 &&
+              disk_len == old_sc_len && memcmp(disk, old_sc, old_sc_len) == 0,
+              "B4-RB existing .sha256 sidecar remains byte-for-byte identical");
+        free(disk);
+        disk = NULL;
+        CHECK(xring_aot_nbg_verify_sidecar(nb_path, sc_path, 0u, &sum) == 0 &&
+              strcmp(sum.network_name, "old_v1_rollback") == 0,
+              "B4-RB restored .nb and old .sha256 verify cleanly together");
+        CHECK(!dir_has_stage_file(dirp), "B4-RB zero leftover staged/backup files after rollback");
+    }
+
+    /* 2b. Brand-new target (no existing .nb): sidecar renameat fails -> half-committed .nb unlinked */
+    (void)snprintf(fresh_nb, sizeof(fresh_nb), "%s/fresh_target.nb", dirp);
+    (void)snprintf(fresh_sc, sizeof(fresh_sc), "%s/fresh_target.nb.sha256", dirp);
+    (void)unlink(fresh_nb);
+    (void)unlink(fresh_sc);
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.nb_base = "fresh_target.nb";
+    ictx.sc_base = "fresh_target.nb.sha256";
+    ictx.fail_sc_rename_errno = ENOSPC;
+    cfg.output_nbg_path = fresh_nb;
+    wargs[0] = fresh_nb;
+    wargs[1] = "fresh_v2_rollback";
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -ENOSPC && res.cleanup_rc == 0 && !res.output_fresh && !res.sidecar_written,
+          "B4-RB brand-new target sidecar renameat failure returns -ENOSPC");
+    CHECK(ictx.linkat_calls == 0 && ictx.nb_rename_ok == 1 &&
+          ictx.sc_rename_fail == 1 && ictx.rb_unlink_ok == 1,
+          "B4-RB brand-new target skips backup and unlinks half-committed .nb");
+    CHECK(access(fresh_nb, F_OK) != 0 && errno == ENOENT && access(fresh_sc, F_OK) != 0,
+          "B4-RB brand-new target leaves neither .nb nor .sha256 on disk");
+    CHECK(!dir_has_stage_file(dirp), "B4-RB brand-new target leaves zero stage files");
+
+    /* 2c. Sidecar renameat failure (-EIO) + staged sidecar unlink failure (-EACCES) propagates both */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.nb_base = "rollback_target.nb";
+    ictx.sc_base = "rollback_target.nb.sha256";
+    ictx.fail_sc_rename_errno = EIO;
+    ictx.fail_sc_unlink_errno = EACCES;
+    cfg.output_nbg_path = nb_path;
+    wargs[0] = nb_path;
+    wargs[1] = "new_v2_rollback";
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -EIO && res.cleanup_rc == -EACCES &&
+          strstr(res.error_detail, "cleanup_rc=-13") != NULL,
+          "B4-RB sidecar renameat + staged sidecar unlinkat double failure propagates both errors");
+    CHECK(xring_aot_read_file_safe(nb_path, 1024u * 1024u, &disk, &disk_len) == 0 &&
+          disk_len == old_len && memcmp(disk, old_buf, old_len) == 0,
+          "B4-RB old .nb still restored despite staged sidecar unlink failure");
+    free(disk);
+    disk = NULL;
+    clean_leftover_stage_files(dirp);
+
+    /* 2d. Both renames succeed, but backup unlinkat fails (-EACCES) -> cleanup_rc propagated */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.nb_base = "rollback_target.nb";
+    ictx.sc_base = "rollback_target.nb.sha256";
+    ictx.fail_bak_unlink_errno = EACCES;
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -EACCES && res.cleanup_rc == -EACCES &&
+          res.output_fresh && res.sidecar_written && ictx.bak_unlink_calls == 1,
+          "B4-RB post-publish backup unlinkat failure is checked and propagated");
+    clean_leftover_stage_files(dirp);
+
+    free(old_buf);
+    free(new_buf);
+    free(old_sc);
+    (void)unlink(nb_path);
+    (void)unlink(sc_path);
+    (void)unlink(fresh_nb);
+    (void)unlink(fresh_sc);
+    (void)rmdir(dirp);
+}
+
+struct b4_alloc_inj_ctx {
+    uid_t fake_euid;
+    int   fchown_errno;
+    int   fstat_errno;
+    int   close_errno;
+    int   unlinkat_errno;
+    int   fchown_calls;
+    int   fstat_calls;
+    int   close_calls;
+    int   unlinkat_calls;
+};
+
+static uid_t alloc_geteuid_cb(void *user)
+{
+    struct b4_alloc_inj_ctx *ctx = (struct b4_alloc_inj_ctx *)user;
+    return ctx->fake_euid;
+}
+
+static int alloc_fchown_cb(int fd, uid_t uid, gid_t gid, void *user)
+{
+    struct b4_alloc_inj_ctx *ctx = (struct b4_alloc_inj_ctx *)user;
+    (void)fd; (void)uid; (void)gid;
+    ctx->fchown_calls++;
+    if (ctx->fchown_errno != 0) {
+        errno = ctx->fchown_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static int alloc_fstat_cb(int fd, struct stat *st, void *user)
+{
+    struct b4_alloc_inj_ctx *ctx = (struct b4_alloc_inj_ctx *)user;
+    ctx->fstat_calls++;
+    if (ctx->fstat_errno != 0) {
+        errno = ctx->fstat_errno;
+        return -1;
+    }
+    return fstat(fd, st);
+}
+
+static int alloc_close_cb(int fd, void *user)
+{
+    struct b4_alloc_inj_ctx *ctx = (struct b4_alloc_inj_ctx *)user;
+    ctx->close_calls++;
+    /* Close the real fd before reporting injected close(2) error so fd_delta stays 0. */
+    (void)close(fd);
+    if (ctx->close_errno != 0) {
+        errno = ctx->close_errno;
+        return -1;
+    }
+    return 0;
+}
+
+static int alloc_unlinkat_cb(int dirfd, const char *path, int flags, void *user)
+{
+    struct b4_alloc_inj_ctx *ctx = (struct b4_alloc_inj_ctx *)user;
+    ctx->unlinkat_calls++;
+    if (ctx->unlinkat_errno == ENOENT) {
+        (void)unlinkat(dirfd, path, flags);
+        errno = ENOENT;
+        return -1;
+    }
+    if (ctx->unlinkat_errno != 0) {
+        errno = ctx->unlinkat_errno;
+        return -1;
+    }
+    return unlinkat(dirfd, path, flags);
+}
+
+static void test_b4_stage_alloc_double_failures(const char *tmp_dir, const char *worker_bin)
+{
+    char dirp[512];
+    char target_nb[640];
+    size_t old_len = 0u;
+    uint8_t *old_buf = NULL;
+    uint8_t *disk = NULL;
+    size_t disk_len = 0u;
+    struct xring_aot_launch_cfg cfg;
+    struct xring_aot_launch_result res;
+    struct xring_aot_fs_ops ops;
+    struct b4_alloc_inj_ctx ictx;
+    int rc;
+
+    CHECK(worker_bin != NULL && access(worker_bin, X_OK) == 0,
+          "B4-ALLOC mock worker binary exists");
+    if (!worker_bin || access(worker_bin, X_OK) != 0)
+        return;
+
+    (void)mkdir(tmp_dir, 0755);
+    (void)snprintf(dirp, sizeof(dirp), "%s/b4_alloc_ut", tmp_dir);
+    (void)mkdir(dirp, 0755);
+    clean_leftover_stage_files(dirp);
+    (void)snprintf(target_nb, sizeof(target_nb), "%s/alloc_keep.nb", dirp);
+    (void)unlink(target_nb);
+
+    old_buf = make_vpmn_sample(XRING_AOT_VPMN_VER_1_0_33, 0x3b8u, 0u, &old_len);
+    CHECK(old_buf != NULL, "B4-ALLOC build old VPMN");
+    CHECK(xring_aot_write_file_atomic(target_nb, old_buf, old_len) == 0, "B4-ALLOC plant old .nb");
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.worker_bin_path = worker_bin;
+    cfg.work_dir = dirp;
+    cfg.output_nbg_path = target_nb;
+    cfg.uid = (uint32_t)(getuid() ? getuid() : 65534u);
+    cfg.gid = (uint32_t)(getgid() ? getgid() : 65534u);
+    cfg.timeout_sec = 5u;
+    cfg.mem_limit_mib = 256u;
+    cfg.check_fs_symlinks = false;
+    cfg.enforce_seccomp = true;
+    cfg.validate_vpmn = true;
+
+    /* 3a. fchown (-EPERM) + unlinkat (-EACCES) double failure */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.fake_euid = 0;
+    ictx.fchown_errno = EPERM;
+    ictx.unlinkat_errno = EACCES;
+    memset(&ops, 0, sizeof(ops));
+    ops.user = &ictx;
+    ops.geteuid_fn = alloc_geteuid_cb;
+    ops.fchown_fn = alloc_fchown_cb;
+    ops.unlinkat_fn = alloc_unlinkat_cb;
+
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -EPERM && res.cleanup_rc == -EACCES &&
+          ictx.fchown_calls == 1 && ictx.unlinkat_calls == 1 &&
+          strstr(res.error_detail, "cleanup_rc=-13") != NULL,
+          "B4-ALLOC fchown + unlinkat double failure preserves primary -EPERM and cleanup_rc=-EACCES");
+    clean_leftover_stage_files(dirp);
+
+    /* 3b. fstat (-EIO) + unlinkat (-EROFS) double failure */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.fake_euid = 1000;
+    ictx.fstat_errno = EIO;
+    ictx.unlinkat_errno = EROFS;
+    memset(&ops, 0, sizeof(ops));
+    ops.user = &ictx;
+    ops.geteuid_fn = alloc_geteuid_cb;
+    ops.fstat_fn = alloc_fstat_cb;
+    ops.unlinkat_fn = alloc_unlinkat_cb;
+
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -EIO && res.cleanup_rc == -EROFS &&
+          ictx.fstat_calls == 1 && ictx.unlinkat_calls == 1 &&
+          strstr(res.error_detail, "cleanup_rc=-30") != NULL,
+          "B4-ALLOC fstat + unlinkat double failure preserves primary -EIO and cleanup_rc=-EROFS");
+    clean_leftover_stage_files(dirp);
+
+    /* 3c. close (-ENOSPC) + unlinkat (-EIO) double failure */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.fake_euid = 1000;
+    ictx.close_errno = ENOSPC;
+    ictx.unlinkat_errno = EIO;
+    memset(&ops, 0, sizeof(ops));
+    ops.user = &ictx;
+    ops.geteuid_fn = alloc_geteuid_cb;
+    ops.close_fn = alloc_close_cb;
+    ops.unlinkat_fn = alloc_unlinkat_cb;
+
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -ENOSPC && res.cleanup_rc == -EIO &&
+          ictx.close_calls == 1 && ictx.unlinkat_calls == 1 &&
+          strstr(res.error_detail, "cleanup_rc=-5") != NULL,
+          "B4-ALLOC close + unlinkat double failure preserves primary -ENOSPC and cleanup_rc=-EIO");
+    clean_leftover_stage_files(dirp);
+
+    /* 3d. fstat (-EIO) + unlinkat (-ENOENT) keeps cleanup_rc == 0 */
+    memset(&ictx, 0, sizeof(ictx));
+    ictx.fake_euid = 1000;
+    ictx.fstat_errno = EIO;
+    ictx.unlinkat_errno = ENOENT;
+    memset(&ops, 0, sizeof(ops));
+    ops.user = &ictx;
+    ops.geteuid_fn = alloc_geteuid_cb;
+    ops.fstat_fn = alloc_fstat_cb;
+    ops.unlinkat_fn = alloc_unlinkat_cb;
+
+    rc = xring_aot_launcher_run_with_ops(&cfg, &ops, &res);
+    CHECK(rc == -EIO && res.cleanup_rc == 0 &&
+          ictx.fstat_calls == 1 && ictx.unlinkat_calls == 1,
+          "B4-ALLOC fstat fail + ENOENT unlinkat preserves -EIO with cleanup_rc=0");
+    CHECK(!dir_has_stage_file(dirp), "B4-ALLOC zero leftover stage files");
+
+    CHECK(xring_aot_read_file_safe(target_nb, 1024u * 1024u, &disk, &disk_len) == 0 &&
+          disk_len == old_len && memcmp(disk, old_buf, old_len) == 0,
+          "B4-ALLOC pre-existing target untouched across all allocation failures");
+    free(disk);
+    free(old_buf);
+    (void)unlink(target_nb);
+    (void)rmdir(dirp);
+}
+
 int main(int argc, char **argv)
 {
-    const char *tmp_dir = (argc > 1) ? argv[1] : "/tmp/u3b_seccomp_ut";
+    const char *tmp_dir = (argc > 1 && argv[1][0] != '\0') ? argv[1] : "/tmp/u3b_seccomp_ut";
+    char default_worker[768];
+    const char *mock_worker = NULL;
     int fd_before = count_open_fds();
     int fd_after;
+
+    default_worker[0] = '\0';
+    if (argc > 2 && argv[2][0] != '\0') {
+        mock_worker = argv[2];
+    } else if (argc > 0 && argv[0] != NULL) {
+        const char *slash = strrchr(argv[0], '/');
+        if (slash && (size_t)(slash - argv[0]) + 24u < sizeof(default_worker)) {
+            size_t dlen = (size_t)(slash - argv[0]);
+            memcpy(default_worker, argv[0], dlen);
+            (void)snprintf(default_worker + dlen, sizeof(default_worker) - dlen,
+                           "/test_b4_mock_worker");
+            mock_worker = default_worker;
+        }
+    }
 
     test_bpf_vm_aarch64_and_x86();
     test_live_kernel_seccomp();
     test_vpmn_sidecar_and_launcher_attacks(tmp_dir);
+    test_p1_25_atomic_write_and_zero_progress(tmp_dir);
+    test_b4_stage_isolation_and_cleanup(tmp_dir);
+    test_b4_sidecar_name_limit_preserves_old(tmp_dir, mock_worker);
+    test_b4_sidecar_rename_fail_rollback(tmp_dir, mock_worker);
+    test_b4_stage_alloc_double_failures(tmp_dir, mock_worker);
     test_aotc_gal_procname_stub();
     test_tsan_concurrency();
 

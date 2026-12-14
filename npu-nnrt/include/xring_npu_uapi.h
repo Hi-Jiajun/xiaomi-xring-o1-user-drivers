@@ -464,7 +464,7 @@ struct xring_npu_cmd_bundle_hdr {
     uint32_t work_mode;      /* +0x1C */
     uint32_t cmd_seg_count;  /* +0x20 1..16 */
     uint32_t subtask_count;  /* +0x24 1..16 */
-    uint32_t io_patch_count; /* +0x28 0..64 */
+    uint32_t io_patch_count; /* +0x28 1..64 (subtasks must cover all inputs & outputs) */
     uint32_t input_count;    /* +0x2C matches NBG input_count */
     uint32_t output_count;   /* +0x30 matches NBG output_count */
     uint32_t payload_offset; /* +0x34 */

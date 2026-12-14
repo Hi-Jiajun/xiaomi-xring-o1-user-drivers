@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "xring_aot_nbg_sidecar.h"
 #include "xring_aot_sandbox_seccomp.h"
 
 #include <dlfcn.h>
@@ -217,38 +218,14 @@ struct openvx_vtbl {
 
 static int write_all_raw(const char *path, const uint8_t *buf, size_t len)
 {
-    int fd;
-    struct stat st;
-    size_t off = 0u;
-
-    /* Worker only writes a regular file at exact output path; zero fchmod/chmod, zero XCRC write. */
-    fd = openat(AT_FDCWD, path,
-                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
-    if (fd < 0)
-        return -errno;
-    if (fstat(fd, &st) != 0) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
+    if (!path || !buf || len == 0u)
         return -EINVAL;
-    }
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            int e = errno;
-            close(fd);
-            return -e;
-        }
-        off += (size_t)n;
-    }
-    if (close(fd) != 0)
-        return -errno;
-    return 0;
+    /*
+     * P1-25: Same-directory exclusive temp file + write()==0 -> -EIO guard +
+     * fsync() + readback integrity check + atomic renameat() (zero fchmod/chmod,
+     * preserves any existing target on error, zero XCRC mutation).
+     */
+    return xring_aot_write_file_atomic(path, buf, len);
 }
 
 static bool resolve_openvx(void *h, struct openvx_vtbl *v)
@@ -341,6 +318,10 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--op") == 0 && i + 1 < argc) {
             op_name = argv[++i];
         } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            if (out_path != NULL) {
+                fprintf(stderr, "AOTC_ERR: duplicate --output option\n");
+                return 2;
+            }
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--gpu-config") == 0 && i + 1 < argc) {
             g_override_gpu_file = argv[++i];
@@ -358,6 +339,17 @@ int main(int argc, char **argv)
         }
     }
 
+    {
+        const char *env_out = getenv("XRING_AOT_OUTPUT_PATH");
+        if (env_out && env_out[0] != '\0') {
+            if (!out_path) {
+                out_path = env_out;
+            } else if (strcmp(out_path, env_out) != 0) {
+                fprintf(stderr, "AOTC_ERR: --output diverges from XRING_AOT_OUTPUT_PATH\n");
+                return 3;
+            }
+        }
+    }
     if (!out_path) {
         usage();
         return 2;

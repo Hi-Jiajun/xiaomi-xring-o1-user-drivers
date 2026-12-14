@@ -175,6 +175,23 @@ XRISP_CDI_API int xrisp_cdi_open_v4l2(const char *dev_path,
 /* Always destroys the session safely (issues best-effort rollback teardown if active). */
 XRISP_CDI_API void xrisp_cdi_destroy(xrisp_cdi_session_t *sess);
 
+/*
+ * Destroys the session with the exact same hardware teardown ordering as
+ * xrisp_cdi_destroy(), returning 0 iff session close and hardware power-down
+ * teardown both succeeded, or a negative errno otherwise. When non-NULL,
+ * *out_powerdown_rc receives the V4L2 hardware power-down status specifically.
+ */
+XRISP_CDI_API int xrisp_cdi_destroy_ex(xrisp_cdi_session_t *sess, int *out_powerdown_rc);
+
+/*
+ * Detailed variant of xrisp_cdi_destroy_ex() that independently reports sensor
+ * power-down and ISP power-down teardown status without conflating them with
+ * capture return codes.
+ */
+XRISP_CDI_API int xrisp_cdi_destroy_detail(xrisp_cdi_session_t *sess,
+                                           int *out_sensor_powerdown_rc,
+                                           int *out_isp_powerdown_rc);
+
 /* State & telemetry accessors (thread-safe). */
 XRISP_CDI_API xrisp_cdi_state_t xrisp_cdi_get_state(xrisp_cdi_session_t *sess);
 XRISP_CDI_API const char *xrisp_cdi_state_name(xrisp_cdi_state_t state);

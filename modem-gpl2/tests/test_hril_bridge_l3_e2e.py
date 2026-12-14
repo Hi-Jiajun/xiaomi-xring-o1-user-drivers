@@ -166,6 +166,7 @@ class MockT800Modem:
         self.inject_bad_next = False
         self.drop_reply_next = False
         self.omit_sim_ids_in_status = False
+        self.at_reply_override: list[tuple[int, bytes]] | None = None
         self.last_answered_idx = 0
         self.last_hangup_idx = 0
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -202,6 +203,10 @@ class MockT800Modem:
         if msg_id == MIPC_SYS_GET_RADIO_POWER_REQ:
             return build_mipc(sim_id, msg_id, txid, [(0x0001, u32(0)), (0x0011, u8(self.radio_state))])
         if msg_id == MIPC_SYS_AT_REQ:
+            if self.at_reply_override is not None:
+                ov = self.at_reply_override
+                self.at_reply_override = None
+                return build_mipc(sim_id, msg_id, txid, ov)
             return build_mipc(sim_id, msg_id, txid, [(0x0001, u32(0)), (0x0012, cstr("T800-OSS-2026.12"))])
         if msg_id == MIPC_SIM_GET_STATUS_REQ:
             tlist = [
@@ -575,6 +580,19 @@ def _run_e2e_inner(openmipcd: Path, bridge_bin: Path, td: Path) -> dict:
         st, _, body = sc_call(cli, OP_GET_BASEBAND, seq, req_base)
         seq += 1
         assert st == 0 and b"T800-OSS-2026.12" in body
+
+        # B6 (P1-30): Missing result TLV or false-positive AT strings MUST fail closed end-to-end with empty baseband
+        for b6_tlvs in (
+            [(0x0012, cstr("T800-LEAK"))],
+            [(0x0001, cstr("NOT OK")), (0x0012, cstr("T800-LEAK"))],
+            [(0x0001, cstr("BROKEN_OK")), (0x0012, cstr("T800-LEAK"))],
+            [(0x0001, cstr("ERROR: OK")), (0x0012, cstr("T800-LEAK"))],
+        ):
+            modem.at_reply_override = b6_tlvs
+            st, _, body = sc_call(cli, OP_GET_BASEBAND, seq, req_base)
+            seq += 1
+            assert st < 0 and body[16:144].split(b"\x00", 1)[0] == b""
+            assert b"T800-LEAK" not in body
 
         st, _, body = sc_call(cli, OP_GET_SIM_STATUS, seq, req_base)
         seq += 1

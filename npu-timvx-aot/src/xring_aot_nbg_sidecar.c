@@ -639,6 +639,57 @@ XRING_AOT_API int xring_aot_read_file_safe(const char *path, size_t max_bytes,
     return 0;
 }
 
+XRING_AOT_API int xring_aot_write_all_with_fn(int fd,
+                                              const uint8_t *data, size_t len,
+                                              ssize_t (*write_fn)(int, const void *, size_t))
+{
+    size_t written = 0u;
+    ssize_t (*fn)(int, const void *, size_t) = write_fn ? write_fn : write;
+
+    if (fd < 0 || (!data && len > 0u))
+        return -EINVAL;
+    while (written < len) {
+        ssize_t n = fn(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -errno;
+        }
+        if (n == 0)
+            return -EIO;
+        written += (size_t)n;
+    }
+    return 0;
+}
+
+static int verify_fd_contents(int fd, const uint8_t *data, size_t len)
+{
+    struct stat st;
+    uint8_t chunk[4096];
+    size_t off = 0u;
+
+    if (fstat(fd, &st) != 0)
+        return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)len)
+        return -EIO;
+
+    while (off < len) {
+        size_t want = (len - off > sizeof(chunk)) ? sizeof(chunk) : (len - off);
+        ssize_t r = pread(fd, chunk, want, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -errno;
+        }
+        if (r == 0)
+            return -EIO;
+        if (memcmp(chunk, data + off, (size_t)r) != 0)
+            return -EIO;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
 XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
                                               const uint8_t *data, size_t len)
 {
@@ -646,9 +697,9 @@ XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
     char tmp_name[256];
     const char *slash;
     const char *base;
+    struct stat tst;
     int dirfd = -1;
     int fd = -1;
-    size_t written = 0u;
     unsigned int attempt;
     int rc;
 
@@ -662,7 +713,7 @@ XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
     if (!slash || slash[1] == '\0')
         return -EINVAL;
     base = slash + 1;
-    if (strlen(base) > 180u)
+    if (strlen(base) > XRING_AOT_MAX_BASENAME_LEN)
         return -ENAMETOOLONG;
 
     if (slash == path) {
@@ -680,11 +731,26 @@ XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
     if (dirfd < 0)
         return -errno;
 
+    if (fstatat(dirfd, base, &tst, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(tst.st_mode)) {
+            close(dirfd);
+            return -ELOOP;
+        }
+        if (!S_ISREG(tst.st_mode)) {
+            close(dirfd);
+            return -EINVAL;
+        }
+    } else if (errno != ENOENT) {
+        rc = -errno;
+        close(dirfd);
+        return rc;
+    }
+
     for (attempt = 0u; attempt < 64u; attempt++) {
         (void)snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%lu.%u",
                        base, (unsigned long)getpid(), attempt);
         /* Mode 0644 passed directly at openat: strictly ZERO fchmod/chmod. */
-        fd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        fd = openat(dirfd, tmp_name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd >= 0)
             break;
         if (errno != EEXIST) {
@@ -698,18 +764,12 @@ XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
         return -EEXIST;
     }
 
-    while (written < len) {
-        ssize_t n = write(fd, data + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            rc = -errno;
-            close(fd);
-            (void)unlinkat(dirfd, tmp_name, 0);
-            close(dirfd);
-            return rc;
-        }
-        written += (size_t)n;
+    rc = xring_aot_write_all_with_fn(fd, data, len, write);
+    if (rc != 0) {
+        close(fd);
+        (void)unlinkat(dirfd, tmp_name, 0);
+        close(dirfd);
+        return rc;
     }
 
     if (fsync(fd) != 0) {
@@ -719,6 +779,15 @@ XRING_AOT_API int xring_aot_write_file_atomic(const char *path,
         close(dirfd);
         return rc;
     }
+
+    rc = verify_fd_contents(fd, data, len);
+    if (rc != 0) {
+        close(fd);
+        (void)unlinkat(dirfd, tmp_name, 0);
+        close(dirfd);
+        return rc;
+    }
+
     if (close(fd) != 0) {
         rc = -errno;
         (void)unlinkat(dirfd, tmp_name, 0);

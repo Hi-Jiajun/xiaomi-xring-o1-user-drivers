@@ -732,9 +732,38 @@ static void *adv_mock_thread(void *arg)
         mipc_builder_t b;
         size_t tlen = 0u;
         int mode = atomic_load(&a->mode);
-        (void)mipc_builder_init(&b, tx, sizeof(tx), dm.hdr.sim_ps_id, dm.hdr.msg_id, dm.hdr.txid);
-        (void)mipc_builder_add_u32(&b, HRIL_MIPC_T_RESULT, 0u);
+        uint8_t rsp_slot = dm.hdr.sim_ps_id;
+        uint16_t rsp_mid = dm.hdr.msg_id;
+        uint32_t rsp_res = 0u;
+        if (dm.hdr.msg_id == MIPC_SYS_AT_REQ) {
+            if (mode == 5) {
+                rsp_mid = MIPC_NW_GET_SIGNAL_REQ; /* P1-30 wrong msg_id */
+            } else if (mode == 6) {
+                rsp_slot = (uint8_t)(dm.hdr.sim_ps_id ^ 1u); /* P1-30 wrong SIM slot */
+            } else if (mode == 7) {
+                rsp_res = 7u; /* P1-30 non-zero result */
+            }
+        }
+        (void)mipc_builder_init(&b, tx, sizeof(tx), rsp_slot, rsp_mid, dm.hdr.txid);
+        if (dm.hdr.msg_id == MIPC_SYS_AT_REQ && mode == 8) {
+            /* B6: omit HRIL_MIPC_T_RESULT completely while carrying baseband string */
+        } else if (dm.hdr.msg_id == MIPC_SYS_AT_REQ && mode == 9) {
+            (void)mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "NOT OK");
+        } else if (dm.hdr.msg_id == MIPC_SYS_AT_REQ && mode == 10) {
+            (void)mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "BROKEN_OK");
+        } else if (dm.hdr.msg_id == MIPC_SYS_AT_REQ && mode == 11) {
+            (void)mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "ERROR: OK");
+        } else if (dm.hdr.msg_id == MIPC_SYS_AT_REQ && mode == 12) {
+            (void)mipc_builder_add_cstr(&b, MIPC_T_AT_STR, "+CGMR: T800-CANON-OK\r\nOK\r\n");
+        } else {
+            (void)mipc_builder_add_u32(&b, HRIL_MIPC_T_RESULT, rsp_res);
+        }
         switch (dm.hdr.msg_id) {
+        case MIPC_SYS_AT_REQ:
+            if (mode != 12) {
+                (void)mipc_builder_add_cstr(&b, HRIL_MIPC_T_BASEBAND, "T800-P130-BB-1");
+            }
+            break;
         case MIPC_SYS_GET_RADIO_POWER_REQ:
             (void)mipc_builder_add_u8(&b, HRIL_MIPC_T_RADIO_STATE, 1u);
             break;
@@ -1135,6 +1164,82 @@ static void test_wire_parity_and_adversarial_regressions(void)
         atomic_store(&am.mode, 3);
         CHK(openmipc_hril_deactivate_data_call(&ctx, 0u, 1) == -EBADMSG);
         CHK(openmipc_hril_hangup_call(&ctx, 0u, 2, 16, true) == -EBADMSG);
+
+        /* P1-30: GET_BASEBAND validates AT response msg_id, SIM slot, and result code */
+        {
+            openmipc_hril_sc_hdr24_t qh, rh;
+            openmipc_hril_req_base_t qb;
+            uint8_t rpay[256];
+            openmipc_hril_wrsp_string_t out_s;
+
+            memset(&qh, 0, sizeof(qh));
+            memset(&qb, 0, sizeof(qb));
+            qh.magic = OPENMIPC_HRIL_SC_MAGIC;
+            qh.version = OPENMIPC_HRIL_SC_VERSION;
+            qh.subsys = OPENMIPC_HRIL_SC_SUBSYS_RIL;
+            qh.opcode = OPENMIPC_HRIL_OP_GET_BASEBAND;
+            qh.flags = OPENMIPC_HRIL_SC_FLAG_REQ;
+            qh.seq_id = 501u;
+            qh.payload_len = (uint32_t)sizeof(qb);
+            qb.slot_id = 0;
+            qb.ril_serial = 91;
+            qb.ril_request = 50;
+
+            atomic_store(&am.mode, 4);
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == 0);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(strcmp(out_s.text, "T800-P130-BB-1") == 0);
+
+            atomic_store(&am.mode, 5); /* wrong msg_id */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EBADMSG);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 6); /* wrong SIM slot */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EBADMSG);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 7); /* non-zero RESULT */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EIO);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            /* B6: missing result TLV and AT substring false positives must fail closed with empty text */
+            atomic_store(&am.mode, 8); /* missing RESULT TLV */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EBADMSG);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 9); /* AT "NOT OK" */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EIO);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 10); /* AT "BROKEN_OK" */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EIO);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 11); /* AT "ERROR: OK" */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == -EIO);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(out_s.text[0] == '\0');
+
+            atomic_store(&am.mode, 12); /* canonical multi-line AT OK */
+            CHK(openmipc_hril_dispatch_sc_frame(&ctx, &qh, (const uint8_t *)&qb,
+                                                &rh, rpay, sizeof(rpay)) == 0);
+            memcpy(&out_s, rpay, sizeof(out_s));
+            CHK(strcmp(out_s.text, "+CGMR: T800-CANON-OK") == 0);
+        }
 
         /* Inject LINK_EVENT(0) -> must set radio UNAVAILABLE and emit EVT_RADIO_STATE */
         uint8_t link_down = 0u;

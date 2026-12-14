@@ -202,6 +202,34 @@ int obs_join_sysroot(char *out, size_t out_cap, const char *sysroot, const char 
     return 0;
 }
 
+int obs_sysfs_probe_exists(const char *sysroot, const char *rel, bool *out_exists)
+{
+    if (!out_exists) {
+        return -EINVAL;
+    }
+    *out_exists = false;
+
+    char path[OBS_PATH_MAX];
+    int rc = obs_join_sysroot(path, sizeof(path), sysroot, rel);
+    if (rc != 0) {
+        return rc;
+    }
+
+    struct stat st;
+    if (fstatat(AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        *out_exists = true;
+        return 0;
+    }
+    int err = errno;
+    if (err == ENOENT || err == ENOTDIR) {
+        *out_exists = false;
+        return 0;
+    }
+    /* Non-ENOENT errors (e.g. EACCES) indicate the path is not statically absent */
+    *out_exists = true;
+    return -err;
+}
+
 int obs_sysfs_read_raw(const char *sysroot, const char *rel,
                        char *buf, size_t cap, size_t *out_len, obs_io_stats_t *stats)
 {
@@ -482,17 +510,23 @@ int obs_parse_tcpc_caps_info(const char *text, obs_pps_caps_t *out)
     }
     memset(out, 0, sizeof(*out));
 
+    bool saw_remote_src_hdr = false;
     bool in_remote_src = false;
+    bool malformed_entry = false;
+    uint32_t valid_cap_entries = 0u;
     const char *p = text;
 
     while (*p != '\0') {
         const char *eol = strchr(p, '\n');
-        size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+        size_t raw_line_len = eol ? (size_t)(eol - p) : strlen(p);
+
+        if (in_remote_src && raw_line_len >= 160u) {
+            malformed_entry = true;
+            break;
+        }
 
         char line[160];
-        if (line_len >= sizeof(line)) {
-            line_len = sizeof(line) - 1u;
-        }
+        size_t line_len = (raw_line_len >= sizeof(line)) ? (sizeof(line) - 1u) : raw_line_len;
         memcpy(line, p, line_len);
         line[line_len] = '\0';
         while (line_len > 0u && (line[line_len - 1u] == '\r' || line[line_len - 1u] == ' ' ||
@@ -501,8 +535,8 @@ int obs_parse_tcpc_caps_info(const char *text, obs_pps_caps_t *out)
         }
 
         if (strncmp(line, "remote_src_cap", 14u) == 0) {
+            saw_remote_src_hdr = true;
             in_remote_src = true;
-            out->has_caps_info = true;
         } else if (in_remote_src) {
             const char *trimmed = line;
             while (*trimmed == ' ' || *trimmed == '\t') {
@@ -516,44 +550,68 @@ int obs_parse_tcpc_caps_info(const char *text, obs_pps_caps_t *out)
             } else {
                 const char *cur = trimmed;
                 uint32_t ptype = 0u, min_mv = 0u, max_mv = 0u, max_ma = 0u;
-                if (parse_u32_token(&cur, &ptype) &&
-                    parse_u32_token(&cur, &min_mv) &&
-                    parse_u32_token(&cur, &max_mv) &&
-                    parse_u32_token(&cur, &max_ma)) {
+                bool tokens_ok = parse_u32_token(&cur, &ptype) &&
+                                 parse_u32_token(&cur, &min_mv) &&
+                                 parse_u32_token(&cur, &max_mv) &&
+                                 parse_u32_token(&cur, &max_ma);
+                while (tokens_ok && (*cur == ' ' || *cur == '\t')) {
+                    cur++;
+                }
+                if (!tokens_ok || *cur != '\0') {
+                    /* Truncated or corrupted numeric capability row: fail closed */
+                    malformed_entry = true;
+                    break;
+                }
+                bool entry_valid = false;
+                if (ptype == 3u) {
                     /* TCPM_POWER_CAP_VAL_TYPE_AUGMENT == 3 (USB-PD 3.0 PPS APDO) */
-                    if (ptype == 3u && min_mv > 0u && max_mv > min_mv &&
-                        max_mv <= 48000u && max_ma > 0u && max_ma <= 20000u) {
-                        uint32_t power_w = (uint32_t)(((uint64_t)max_mv * (uint64_t)max_ma) / 1000000ULL);
-                        out->apdo_count++;
+                    entry_valid = (min_mv > 0u && max_mv > min_mv &&
+                                   max_mv <= 48000u && max_ma > 0u && max_ma <= 20000u);
+                } else if (ptype == 0u || ptype == 2u) {
+                    /* Fixed or Variable PDO */
+                    entry_valid = (min_mv > 0u && max_mv >= min_mv &&
+                                   max_mv <= 48000u && max_ma > 0u && max_ma <= 20000u);
+                } else if (ptype == 1u) {
+                    /* Battery PDO (ioper field carries power in mW) */
+                    entry_valid = (min_mv > 0u && max_mv >= min_mv &&
+                                   max_mv <= 48000u && max_ma > 0u);
+                }
+                if (!entry_valid) {
+                    malformed_entry = true;
+                    break;
+                }
+                valid_cap_entries++;
+                if (ptype == 3u) {
+                    uint32_t power_w = (uint32_t)(((uint64_t)max_mv * (uint64_t)max_ma) / 1000000ULL);
+                    out->apdo_count++;
 
-                        /*
-                         * Match kernel mca_quick_charger.h thresholds independently:
-                         *   DIV_4: max_mv >= 18000 && min_mv <= 12000
-                         *   DIV_2: max_mv >= 9000  && min_mv <= 6000
-                         */
-                        if (max_mv >= 18000u && min_mv <= 12000u) {
-                            if (!out->has_div4_apdo ||
-                                max_ma > out->div4_max_ma ||
-                                (max_ma == out->div4_max_ma && power_w > out->div4_max_w)) {
-                                out->has_div4_apdo = true;
-                                out->div4_min_mv = min_mv;
-                                out->div4_max_mv = max_mv;
-                                out->div4_max_ma = max_ma;
-                                out->div4_max_w = power_w;
-                            }
+                    /*
+                     * Match kernel mca_quick_charger.h thresholds independently:
+                     *   DIV_4: max_mv >= 18000 && min_mv <= 12000
+                     *   DIV_2: max_mv >= 9000  && min_mv <= 6000
+                     */
+                    if (max_mv >= 18000u && min_mv <= 12000u) {
+                        if (!out->has_div4_apdo ||
+                            max_ma > out->div4_max_ma ||
+                            (max_ma == out->div4_max_ma && power_w > out->div4_max_w)) {
+                            out->has_div4_apdo = true;
+                            out->div4_min_mv = min_mv;
+                            out->div4_max_mv = max_mv;
+                            out->div4_max_ma = max_ma;
+                            out->div4_max_w = power_w;
                         }
-                        if (max_mv >= 9000u && min_mv <= 6000u) {
-                            uint32_t div2_eff_mv = (max_mv > 11000u) ? 11000u : max_mv;
-                            uint32_t div2_w = (uint32_t)(((uint64_t)div2_eff_mv * (uint64_t)max_ma) / 1000000ULL);
-                            if (!out->has_div2_apdo ||
-                                div2_w > out->div2_max_w ||
-                                (div2_w == out->div2_max_w && max_ma > out->div2_max_ma)) {
-                                out->has_div2_apdo = true;
-                                out->div2_min_mv = min_mv;
-                                out->div2_max_mv = max_mv;
-                                out->div2_max_ma = max_ma;
-                                out->div2_max_w = div2_w;
-                            }
+                    }
+                    if (max_mv >= 9000u && min_mv <= 6000u) {
+                        uint32_t div2_eff_mv = (max_mv > 11000u) ? 11000u : max_mv;
+                        uint32_t div2_w = (uint32_t)(((uint64_t)div2_eff_mv * (uint64_t)max_ma) / 1000000ULL);
+                        if (!out->has_div2_apdo ||
+                            div2_w > out->div2_max_w ||
+                            (div2_w == out->div2_max_w && max_ma > out->div2_max_ma)) {
+                            out->has_div2_apdo = true;
+                            out->div2_min_mv = min_mv;
+                            out->div2_max_mv = max_mv;
+                            out->div2_max_ma = max_ma;
+                            out->div2_max_w = div2_w;
                         }
                     }
                 }
@@ -566,7 +624,16 @@ int obs_parse_tcpc_caps_info(const char *text, obs_pps_caps_t *out)
         p = eol + 1;
     }
 
-    return out->has_caps_info ? 0 : -ENODATA;
+    if (malformed_entry) {
+        memset(out, 0, sizeof(*out));
+        return -EBADMSG;
+    }
+    if (!saw_remote_src_hdr || valid_cap_entries == 0u) {
+        memset(out, 0, sizeof(*out));
+        return -ENODATA;
+    }
+    out->has_caps_info = true;
+    return 0;
 }
 
 void obs_keyset_zero(obs_keyset_t *ks)

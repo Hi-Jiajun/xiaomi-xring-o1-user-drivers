@@ -16,6 +16,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -601,6 +603,13 @@ def stage2_host_multimode_suites(repo_root: Path, work_dir: Path, tsan_runs: int
          {"TSAN_OPTIONS": "halt_on_error=1"}),
     ]
 
+    mock_worker_bin = sdir / "test_b4_mock_worker"
+    run_cmd([
+        "/usr/bin/clang", "-std=c11", "-O2", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=3",
+        "-Wall", "-Wextra", "-Werror",
+        aot_dir / "tests/test_b4_mock_worker.c", "-o", mock_worker_bin,
+    ], env=det_env(sdir / "tmp_mw"))
+
     def run_mode(item: tuple[str, str, str, list[str], dict[str, str]]) -> tuple[str, str, str]:
         mname, cc, cxx, flags, extra_env = item
         mdir = sdir / mname
@@ -614,7 +623,7 @@ def stage2_host_multimode_suites(repo_root: Path, work_dir: Path, tsan_runs: int
         for r in range(runs):
             ut_d = mdir / f"ut_s_{r}"
             ut_d.mkdir(parents=True, exist_ok=True)
-            _, out = run_cmd([bin_s, str(ut_d)], env=env)
+            _, out = run_cmd([bin_s, str(ut_d), str(mock_worker_bin)], env=env)
             if "U3B_SECCOMP_SIDECAR_SUITE_PASS" not in out or "fd_delta=0" not in out:
                 raise RuntimeError(f"Seccomp suite failed ({mname} run {r}):\n{out}")
             s_last = out.strip()
@@ -686,6 +695,7 @@ def stage2_host_multimode_suites(repo_root: Path, work_dir: Path, tsan_runs: int
         ("env_viv_gpu_dev_null", {"VIV_GPU_FILE": "/dev/null"}, ["--output", str(sdir / "adv1.nb")]),
         ("env_viv_gpu_traversal", {"VIV_GPU_FILE": "/vendor/../etc/passwd"}, ["--output", str(sdir / "adv2.nb")]),
         ("env_viv_gpu_overlong_95", {"VIV_GPU_FILE": "/" + "a" * 95 + ".cfg"}, ["--output", str(sdir / "adv3.nb")]),
+        ("env_output_path_mismatch", {"XRING_AOT_OUTPUT_PATH": str(sdir / "env_other.nb")}, ["--output", str(sdir / "adv4.nb")]),
         ("output_existing_fifo", {}, ["--output", str(fifo_out)]),
     ):
         rc_a, _ = run_cmd(
@@ -717,9 +727,12 @@ def build_dual_abi_round(repo_root: Path, rd: Path,
     android_ndk = tc["android_ndk"]
     builtins = tc["builtins"]
     musl_incs = tc["musl_incs"]
-    assert isinstance(llvm_root, Path) and isinstance(ohos_libc, Path)
-    assert isinstance(ohos_libcxx, Path) and isinstance(android_ndk, Path)
-    assert isinstance(builtins, Path) and isinstance(musl_incs, list)
+    if not (isinstance(llvm_root, Path) and isinstance(ohos_libc, Path)):
+        raise RuntimeError("toolchain resolution missing llvm_root or ohos_libc")
+    if not (isinstance(ohos_libcxx, Path) and isinstance(android_ndk, Path)):
+        raise RuntimeError("toolchain resolution missing ohos_libcxx or android_ndk")
+    if not (isinstance(builtins, Path) and isinstance(musl_incs, list)):
+        raise RuntimeError("toolchain resolution missing builtins or musl_incs")
 
     llvm_bin = llvm_root / "bin"
     clang = llvm_bin / "clang"
@@ -880,7 +893,8 @@ def build_dual_abi_round(repo_root: Path, rd: Path,
 def stage3_dual_abi_r1_r2(repo_root: Path, work_dir: Path, out_dir: Path,
                           tc: dict[str, Path | list[str] | None]) -> dict:
     llvm_root = tc["llvm_root"]
-    assert isinstance(llvm_root, Path)
+    if not isinstance(llvm_root, Path):
+        raise RuntimeError("toolchain resolution missing llvm_root")
     llvm_bin = llvm_root / "bin"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
@@ -994,8 +1008,10 @@ def stage4a_ohos_aarch64_live_qemu(repo_root: Path, work_dir: Path, out_dir: Pat
     ohos_libcxx = tc["ohos_libcxx"]
     builtins = tc["builtins"]
     musl_incs = tc["musl_incs"]
-    assert isinstance(llvm_root, Path) and isinstance(ohos_libc, Path)
-    assert isinstance(ohos_libcxx, Path) and isinstance(builtins, Path) and isinstance(musl_incs, list)
+    if not (isinstance(llvm_root, Path) and isinstance(ohos_libc, Path)):
+        raise RuntimeError("toolchain resolution missing llvm_root or ohos_libc")
+    if not (isinstance(ohos_libcxx, Path) and isinstance(builtins, Path) and isinstance(musl_incs, list)):
+        raise RuntimeError("toolchain resolution missing ohos_libcxx, builtins, or musl_incs")
 
     ohos_root = work_dir / "ohos_root"
     (ohos_root / "lib").mkdir(parents=True, exist_ok=True)
@@ -1014,7 +1030,7 @@ def stage4a_ohos_aarch64_live_qemu(repo_root: Path, work_dir: Path, out_dir: Pat
     ohos_launcher = out_dir / "bin/xring_aot_sandbox_launcher-ohos-aarch64"
     _, bpf_pre_out = run_cmd([qa, "-L", ohos_root, ohos_launcher, "dump-bpf", "--arch", "aarch64", "--stage", "pre"])
     _, bpf_post_out = run_cmd([qa, "-L", ohos_root, ohos_launcher, "dump-bpf", "--arch", "aarch64", "--stage", "post"])
-    if "insns=97" not in bpf_pre_out or "insns=97" not in bpf_post_out:
+    if "insns=101" not in bpf_pre_out or "insns=101" not in bpf_post_out:
         raise AssertionError(f"Unexpected OHOS dump-bpf output:\n{bpf_pre_out}\n{bpf_post_out}")
 
     # Synthesize a clean non-XCRC VPMN container using in-repo xring-npu-ctl and test OHOS launcher seal/verify/tamper/clobber
@@ -1416,11 +1432,11 @@ def stage4b_optional_os4_bionic_aot_probe(repo_root: Path, work_dir: Path, out_d
 
     expected_allow = {
         "clock_gettime", "close", "exit", "exit_group", "faccessat", "fcntl", "fstat",
-        "fstatfs", "futex", "getpid", "getrandom", "gettid", "gettimeofday", "getuid",
+        "fstatfs", "fsync", "futex", "getpid", "getrandom", "gettid", "gettimeofday", "getuid",
         "ioctl", "madvise", "mmap", "mprotect", "munmap", "newfstatat", "openat",
-        "prctl", "pread64", "read", "readlinkat", "rt_sigaction", "rt_sigprocmask",
-        "sched_getaffinity", "sched_getscheduler", "set_tid_address", "sigaltstack",
-        "statx", "rseq", "write", "writev",
+        "prctl", "pread64", "read", "readlinkat", "renameat", "renameat2",
+        "rt_sigaction", "rt_sigprocmask", "sched_getaffinity", "sched_getscheduler",
+        "set_tid_address", "sigaltstack", "statx", "rseq", "unlinkat", "write", "writev",
     }
     unexpected_scs = sorted(set(union_syscalls.keys()) - expected_allow)
     if unexpected_scs:
@@ -1436,7 +1452,8 @@ def stage4b_optional_os4_bionic_aot_probe(repo_root: Path, work_dir: Path, out_d
     # mirroring OS4 libOpenVX.so -> libGAL.so: main PIE MUST preempt libmock_gal_interpose.so's -7 stub.
     android_ndk = tc["android_ndk"]
     llvm_root = tc["llvm_root"]
-    assert isinstance(android_ndk, Path) and isinstance(llvm_root, Path)
+    if not (isinstance(android_ndk, Path) and isinstance(llvm_root, Path)):
+        raise RuntimeError("toolchain resolution missing android_ndk or llvm_root")
     and_cc = android_ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
     mock_gal_c = work_dir / "mock_gal_interpose.c"
     mock_gal_c.write_text(r'''
@@ -1758,6 +1775,7 @@ def stage5_live_kernel_landlock_seccomp_e2e(repo_root: Path, work_dir: Path,
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static void wr32(uint8_t *p, uint32_t v) {
@@ -1860,11 +1878,36 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(mode, "noop_no_write") == 0) {
+        return 0;
+    }
+
+    if (strcmp(mode, "wait_ro_fail") == 0) {
+        const char *flagp = (argc > 4 && argv[4][0] != '\0') ? argv[4] : NULL;
+        if (flagp) {
+            int ffd = open(flagp, O_WRONLY|O_CREAT|O_TRUNC, 0644);
+            if (ffd >= 0) close(ffd);
+        }
+        for (int i = 0; i < 400; i++) {
+            if (syscall(SYS_faccessat, AT_FDCWD, ".", W_OK) != 0)
+                break;
+            struct timespec slp = { 0, 5L * 1000000L };
+            (void)nanosleep(&slp, NULL);
+        }
+        return 7;
+    }
+
     uint32_t hdr = 0x3b8;
     uint32_t total = hdr + 116 + 116 + 76 + 32 + 64;
     uint8_t *b = calloc(1, total);
     wr32(b+0x00, 0x4E4D5056u); wr32(b+0x04, 0x00010021u); wr32(b+0x08, 0x1000002Bu);
-    memcpy(b+0x0c, "e2e_launcher_net", 16);
+    if (strcmp(mode, "ok_tag") == 0 && argc > 4 && argv[4][0] != '\0') {
+        size_t tlen = strlen(argv[4]);
+        if (tlen > 31u) tlen = 31u;
+        memcpy(b+0x0c, argv[4], tlen);
+    } else {
+        memcpy(b+0x0c, "e2e_launcher_net", 16);
+    }
     wr32(b+0x4c, 1); wr32(b+0x50, 1); wr32(b+0x54, 1); wr32(b+0x58, 1); wr32(b+0x60, 1);
     wr32(b+0x15c, 4096); wr32(b+0x160, 64); wr32(b+0x174, 4096);
     uint32_t o0 = hdr, o1 = o0+116, o2 = o1+116, o3 = o2+76, o5 = o3+32;
@@ -1886,6 +1929,16 @@ int main(int argc, char **argv) {
     if (write(fd, b, total) != (ssize_t)total) { close(fd); free(b); return 41; }
     close(fd);
     free(b);
+    if (strcmp(mode, "wait_ro_ok") == 0 && argc > 4 && argv[4][0] != '\0') {
+        int ffd = open(argv[4], O_WRONLY|O_CREAT|O_TRUNC, 0644);
+        if (ffd >= 0) close(ffd);
+        for (int i = 0; i < 400; i++) {
+            if (syscall(SYS_faccessat, AT_FDCWD, ".", W_OK) != 0)
+                break;
+            struct timespec slp = { 0, 5L * 1000000L };
+            (void)nanosleep(&slp, NULL);
+        }
+    }
     return 0;
 }
 ''', encoding="utf-8")
@@ -2021,6 +2074,197 @@ int main(int argc, char **argv) {
     if rc_under != 1 or "rc=-22" not in txt_under or "mem_limit_mib out of [16..65536]" not in txt_under or out_under.exists():
         raise AssertionError(f"E2E --mem-mib 15 was NOT rejected:\n{txt_under}")
 
+    # P1-24: Stale pre-existing valid .nb MUST NOT masquerade as fresh output when worker exits 0 without writing!
+    stale_nb = rw_d / "stale_guard.nb"
+    stale_sc = rw_d / "stale_guard.nb.sha256"
+    shutil.copy2(out_ok, stale_nb)
+    orig_stale_bytes = stale_nb.read_bytes()
+    rc_stale, txt_stale = run_cmd([
+        host_launcher, "run", "--require-landlock",
+        "--worker", worker_bin, "--work-dir", rw_d, "--output", stale_nb,
+        "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+        "--", "noop_no_write", str(stale_nb),
+    ], allow_rc=(1,))
+    if rc_stale != 1 or "rc=-2" not in txt_stale or stale_sc.exists() or stale_nb.read_bytes() != orig_stale_bytes:
+        raise AssertionError(f"P1-24 stale .nb spoofing was NOT blocked or old file altered:\n{txt_stale}")
+
+    # P1-24: Divergent worker --output rejected pre-fork
+    rc_div, txt_div = run_cmd([
+        host_launcher, "run", "--require-landlock",
+        "--worker", worker_bin, "--work-dir", rw_d, "--output", stale_nb,
+        "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+        "--", "--output", str(rw_d / "divergent.nb"),
+    ], allow_rc=(1,))
+    if rc_div != 1 or "rc=-22" not in txt_div or "diverges" not in txt_div:
+        raise AssertionError(f"P1-24 divergent worker --output was NOT rejected:\n{txt_div}")
+
+    # P1-25: Failing compilation over existing valid .nb preserves old artifact intact
+    rc_keep, txt_keep = run_cmd([
+        host_launcher, "run", "--require-landlock",
+        "--worker", worker_bin, "--work-dir", rw_d, "--output", stale_nb,
+        "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+        "--", "xcrc_bad", str(stale_nb),
+    ], allow_rc=(1,))
+    if rc_keep != 1 or stale_nb.read_bytes() != orig_stale_bytes:
+        raise AssertionError(f"P1-25 existing valid .nb was NOT preserved on failed run:\n{txt_keep}")
+    stale_nb.unlink(missing_ok=True)
+
+    # B4-1: Concurrent compilation to the SAME official target with zero disappearance window
+    conc_d = edir / "b4_conc"
+    conc_d.mkdir(parents=True, exist_ok=True)
+    conc_nb = conc_d / "shared_target.nb"
+    shutil.copy2(out_ok, conc_nb)
+    orig_conc_bytes = conc_nb.read_bytes()
+    reader_stop = threading.Event()
+    reader_stats = {"reads": 0, "enoent": 0, "bad_magic": 0}
+
+    def _conc_reader() -> None:
+        while not reader_stop.is_set():
+            try:
+                blob = conc_nb.read_bytes()
+                if len(blob) != len(orig_conc_bytes) or blob[:4] != b"VPMN":
+                    reader_stats["bad_magic"] += 1
+                else:
+                    reader_stats["reads"] += 1
+            except FileNotFoundError:
+                reader_stats["enoent"] += 1
+
+    def _conc_worker(idx: int) -> str:
+        _, out_t = run_cmd([
+            host_launcher, "run", "--require-landlock",
+            "--worker", worker_bin, "--work-dir", conc_d, "--output", conc_nb,
+            "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+            "--", "ok_tag", str(conc_nb), "", "conc_net_v2_new",
+        ])
+        if "LAUNCHER_OK" not in out_t or "fresh=1" not in out_t or "landlock=1" not in out_t:
+            raise AssertionError(f"B4 concurrent worker {idx} failed:\n{out_t}")
+        return out_t.strip()
+
+    rth = threading.Thread(target=_conc_reader, daemon=True)
+    rth.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            conc_outs = list(ex.map(_conc_worker, range(4)))
+    finally:
+        reader_stop.set()
+        rth.join(timeout=2.0)
+
+    if reader_stats["enoent"] != 0 or reader_stats["bad_magic"] != 0 or reader_stats["reads"] == 0:
+        raise AssertionError(f"B4 concurrent reader observed missing/corrupt official target: {reader_stats}")
+    if conc_nb.read_bytes() == orig_conc_bytes or b"conc_net_v2_new" not in conc_nb.read_bytes():
+        raise AssertionError("B4 concurrent compile did not atomically publish new network artifact")
+    leftover_conc = list(conc_d.glob(".xring_aot_stage.*"))
+    if leftover_conc:
+        raise AssertionError(f"B4 leftover staged files after concurrent build: {leftover_conc}")
+    run_cmd([host_launcher, "verify-nb", "--input", conc_nb, "--sidecar", conc_d / "shared_target.nb.sha256"])
+
+    # B4-2: Publish renameat() failure (--no-vpmn, -EACCES on RO parent dir) preserves old official target & propagates cleanup_rc
+    b4_ro_d = edir / "b4_pub_fail"
+    b4_ro_d.mkdir(parents=True, exist_ok=True)
+    b4_ro_nb = b4_ro_d / "official_keep.nb"
+    b4_ro_sc = b4_ro_d / "official_keep.nb.sha256"
+    b4_ready_ok = b4_ro_d / "ready_ok.flag"
+    shutil.copy2(out_ok, b4_ro_nb)
+    run_cmd([host_launcher, "seal-nb", "--input", b4_ro_nb, "--sidecar", b4_ro_sc])
+    orig_ro_bytes = b4_ro_nb.read_bytes()
+    orig_ro_sc_bytes = b4_ro_sc.read_bytes()
+
+    def _flip_dir_ro(flag_path: Path, target_dir: Path) -> None:
+        dl = time.monotonic() + 3.0
+        while time.monotonic() < dl:
+            if flag_path.exists():
+                os.chmod(target_dir, 0o555)
+                return
+            time.sleep(0.005)
+
+    t_ro1 = threading.Thread(target=_flip_dir_ro, args=(b4_ready_ok, b4_ro_d), daemon=True)
+    t_ro1.start()
+    try:
+        rc_pubf, txt_pubf = run_cmd([
+            host_launcher, "run", "--require-landlock", "--no-vpmn",
+            "--worker", worker_bin, "--work-dir", b4_ro_d, "--output", b4_ro_nb,
+            "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+            "--", "wait_ro_ok", str(b4_ro_nb), "", str(b4_ready_ok),
+        ], allow_rc=(1,))
+    finally:
+        t_ro1.join(timeout=2.0)
+        os.chmod(b4_ro_d, 0o755)
+    if (rc_pubf != 1 or " rc=-13 " not in txt_pubf or " exit=0 sig=0 " not in txt_pubf
+            or " cleanup_rc=-13 " not in txt_pubf
+            or "atomic renameat publish to output_nbg_path failed" not in txt_pubf):
+        raise AssertionError(f"B4 publish renameat failure / cleanup_rc not propagated:\n{txt_pubf}")
+    if b4_ro_nb.read_bytes() != orig_ro_bytes or b4_ro_sc.read_bytes() != orig_ro_sc_bytes:
+        raise AssertionError("B4 old official target was altered when publish renameat failed")
+    for lf in b4_ro_d.glob(".xring_aot_stage.*"):
+        lf.unlink(missing_ok=True)
+    b4_ready_ok.unlink(missing_ok=True)
+
+    # B4-2b: Sidecar pre-stage failure (validate_vpmn=1, -EACCES on RO parent dir) aborts before touching .nb
+    b4_ready_sc = b4_ro_d / "ready_sc.flag"
+    t_ro_sc = threading.Thread(target=_flip_dir_ro, args=(b4_ready_sc, b4_ro_d), daemon=True)
+    t_ro_sc.start()
+    try:
+        rc_scf, txt_scf = run_cmd([
+            host_launcher, "run", "--require-landlock",
+            "--worker", worker_bin, "--work-dir", b4_ro_d, "--output", b4_ro_nb,
+            "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+            "--", "wait_ro_ok", str(b4_ro_nb), "", str(b4_ready_sc),
+        ], allow_rc=(1,))
+    finally:
+        t_ro_sc.join(timeout=2.0)
+        os.chmod(b4_ro_d, 0o755)
+    if (rc_scf != 1 or " rc=-13 " not in txt_scf or " exit=0 sig=0 " not in txt_scf
+            or " cleanup_rc=-13 " not in txt_scf
+            or "failed to pre-stage verified sidecar" not in txt_scf):
+        raise AssertionError(f"B4 sidecar pre-stage failure / cleanup_rc not propagated:\n{txt_scf}")
+    if b4_ro_nb.read_bytes() != orig_ro_bytes or b4_ro_sc.read_bytes() != orig_ro_sc_bytes:
+        raise AssertionError("B4 old official target or sidecar was altered when sidecar pre-stage failed")
+    for lf in b4_ro_d.glob(".xring_aot_stage.*"):
+        lf.unlink(missing_ok=True)
+    b4_ready_sc.unlink(missing_ok=True)
+
+    # B4-4: 174-byte .nb + 181-byte default .sha256 rejected pre-publish with -ENAMETOOLONG (-36)
+    b4_174_nb = b4_ro_d / ("m" * 171 + ".nb")
+    b4_181_sc = b4_ro_d / ("m" * 171 + ".nb.sha256")
+    shutil.copy2(out_ok, b4_174_nb)
+    b4_181_sc.write_bytes(orig_ro_sc_bytes)
+    orig_174_bytes = b4_174_nb.read_bytes()
+    rc_174, txt_174 = run_cmd([
+        host_launcher, "run", "--require-landlock",
+        "--worker", worker_bin, "--work-dir", b4_ro_d, "--output", b4_174_nb,
+        "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+        "--", "ok_tag", str(b4_174_nb), "", "must_not_replace_174",
+    ], allow_rc=(1,))
+    if rc_174 != 1 or " rc=-36 " not in txt_174 or " cleanup_rc=0 " not in txt_174:
+        raise AssertionError(f"B4 174B .nb / 181B .sha256 was NOT rejected with -ENAMETOOLONG:\n{txt_174}")
+    if b4_174_nb.read_bytes() != orig_174_bytes or b4_181_sc.read_bytes() != orig_ro_sc_bytes:
+        raise AssertionError("B4 174B .nb or 181B .sha256 was altered despite -ENAMETOOLONG rejection")
+    b4_174_nb.unlink(missing_ok=True)
+    b4_181_sc.unlink(missing_ok=True)
+
+    # B4-3: Worker failure + RO parent dir propagates cleanup unlinkat failure (rc=-10, exit=7, cleanup_rc=-13)
+    b4_ready_fail = b4_ro_d / "ready_fail.flag"
+    t_ro2 = threading.Thread(target=_flip_dir_ro, args=(b4_ready_fail, b4_ro_d), daemon=True)
+    t_ro2.start()
+    try:
+        rc_clnf, txt_clnf = run_cmd([
+            host_launcher, "run", "--require-landlock",
+            "--worker", worker_bin, "--work-dir", b4_ro_d, "--output", b4_ro_nb,
+            "--timeout", "5", "--mem-mib", "256", "--max-out-mib", "1",
+            "--", "wait_ro_fail", str(b4_ro_nb), "", str(b4_ready_fail),
+        ], allow_rc=(1,))
+    finally:
+        t_ro2.join(timeout=2.0)
+        os.chmod(b4_ro_d, 0o755)
+    if (rc_clnf != 1 or " rc=-10 " not in txt_clnf or " exit=7 sig=0 " not in txt_clnf
+            or " cleanup_rc=-13 " not in txt_clnf or "(cleanup_rc=-13)" not in txt_clnf):
+        raise AssertionError(f"B4 worker-fail cleanup error not propagated:\n{txt_clnf}")
+    if b4_ro_nb.read_bytes() != orig_ro_bytes:
+        raise AssertionError("B4 old official target was altered on worker failure + cleanup failure")
+    for lf in b4_ro_d.glob(".xring_aot_stage.*"):
+        lf.unlink(missing_ok=True)
+    b4_ready_fail.unlink(missing_ok=True)
+
     return {
         "clean_seccomp_landlock_run": txt_ok.strip(),
         "landlock_dev_etc_outside_blocked": True,
@@ -2034,6 +2278,14 @@ int main(int argc, char **argv) {
         "rlimit_as_explicit_65536_mib": txt_64g.strip(),
         "rlimit_as_65537_rejected": txt_over.strip(),
         "rlimit_as_15_rejected": txt_under.strip(),
+        "p1_24_stale_nb_spoofing_blocked": txt_stale.strip(),
+        "p1_24_divergent_worker_output_rejected": txt_div.strip(),
+        "p1_25_existing_nb_preserved_on_fail": txt_keep.strip(),
+        "b4_concurrent_same_target_zero_gap": {"workers": len(conc_outs), "reader": reader_stats},
+        "b4_publish_rename_fail_preserves_old": txt_pubf.strip(),
+        "b4_sidecar_stage_fail_preserves_old": txt_scf.strip(),
+        "b4_174b_nb_181b_sidecar_enametoolong_preserves_old": txt_174.strip(),
+        "b4_cleanup_error_propagated": txt_clnf.strip(),
     }
 
 
@@ -2116,7 +2368,8 @@ def main() -> int:
 
         # 1. Standalone Makefile + in-repo npu-nnrt semantics
         llvm_root = tc["llvm_root"]
-        assert isinstance(llvm_root, Path)
+        if not isinstance(llvm_root, Path):
+            raise RuntimeError("toolchain resolution missing llvm_root")
         s1 = stage1_inrepo_makefile_and_npu_semantics(
             repo_root, td, llvm_root / "bin", dump_erofs if have_os4 else None, os4_ven if have_os4 else None
         )
@@ -2133,7 +2386,8 @@ def main() -> int:
 
         # 4b. Optional external OS4 Bionic AOT -strace + 20 OS4 .nb + Cross-ABI E2E
         if have_os4:
-            assert os4_sys is not None and os4_ven is not None
+            if os4_sys is None or os4_ven is None:
+                raise RuntimeError("OS4 probe enabled but os4_sys or os4_ven is None")
             os4_nb_d = Path(s1["os4_v20_v21_nb_dir"]) if s1["os4_v20_v21_nb_dir"] else None
             s4b = stage4b_optional_os4_bionic_aot_probe(
                 repo_root, td, out_dir, qa, Path(s2["host_launcher_bin"]),

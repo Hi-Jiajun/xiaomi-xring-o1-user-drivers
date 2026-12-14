@@ -503,6 +503,7 @@ typedef struct s9_mock_state {
     bool      inj_flush_eintr;
     bool      inj_req_meta_id_zero;
     int       inj_sensor_pu_errno;
+    int       inj_sensor_pd_errno;
     uint32_t  inj_probe_mask;
     uint32_t  inj_open_status;
     uint32_t  inj_init_status;
@@ -1884,6 +1885,12 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         case XRISP_CAM_CMD_SENSOR_POWER_DOWN:
             g_m.last_sensor_pd_ioctl_size = ca->size;
             mock_log_ev(S9_EV_SENSOR_PD, ca->size, 0u);
+            if (g_m.inj_sensor_pd_errno != 0) {
+                int e = g_m.inj_sensor_pd_errno;
+                pthread_mutex_unlock(&g_mlock);
+                errno = e;
+                return -1;
+            }
             pthread_mutex_unlock(&g_mlock);
             return 0;
         case XRISP_CAM_CMD_ISP_MSG_SEND: {
@@ -5467,6 +5474,370 @@ static void test_t19_step10_4cam_i3c_align64_ois_and_dng(const char *tmp_dir)
     free(db);
 }
 
+extern int xrisp_raw_ctl_main_entry(int argc, char **argv);
+
+static int run_cli_capture_output(const char *tmp_dir, int argc, char **argv,
+                                  char *out_buf, size_t out_cap,
+                                  char *err_buf, size_t err_cap)
+{
+    char out_p[512], err_p[512];
+    int fd_out = -1, fd_err = -1;
+    int save_out = -1, save_err = -1;
+    int cli_rc = -1;
+    ssize_t nr;
+
+    if (out_buf && out_cap > 0u) out_buf[0] = '\0';
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    (void)snprintf(out_p, sizeof(out_p), "%s/p1_29_cli_stdout.txt", tmp_dir);
+    (void)snprintf(err_p, sizeof(err_p), "%s/p1_29_cli_stderr.txt", tmp_dir);
+    (void)unlink(out_p);
+    (void)unlink(err_p);
+
+    fd_out = __real_openat(AT_FDCWD, out_p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    fd_err = __real_openat(AT_FDCWD, err_p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    save_out = dup(STDOUT_FILENO);
+    save_err = dup(STDERR_FILENO);
+    if (fd_out >= 0 && fd_err >= 0 && save_out >= 0 && save_err >= 0) {
+        (void)fflush(stdout);
+        (void)fflush(stderr);
+        if (dup2(fd_out, STDOUT_FILENO) >= 0 && dup2(fd_err, STDERR_FILENO) >= 0) {
+            cli_rc = xrisp_raw_ctl_main_entry(argc, argv);
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+        }
+        (void)dup2(save_out, STDOUT_FILENO);
+        (void)dup2(save_err, STDERR_FILENO);
+        if (out_buf && out_cap > 1u) {
+            (void)lseek(fd_out, 0, SEEK_SET);
+            nr = read(fd_out, out_buf, out_cap - 1u);
+            if (nr > 0) out_buf[nr] = '\0';
+        }
+        if (err_buf && err_cap > 1u) {
+            (void)lseek(fd_err, 0, SEEK_SET);
+            nr = read(fd_err, err_buf, err_cap - 1u);
+            if (nr > 0) err_buf[nr] = '\0';
+        }
+    }
+    if (save_out >= 0) __real_close(save_out);
+    if (save_err >= 0) __real_close(save_err);
+    if (fd_out >= 0) __real_close(fd_out);
+    if (fd_err >= 0) __real_close(fd_err);
+    (void)unlink(out_p);
+    (void)unlink(err_p);
+    return cli_rc;
+}
+
+static bool write_test_blob_file(const char *path, const uint8_t *buf, size_t len)
+{
+    int fd = __real_openat(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    size_t off = 0u;
+    if (fd < 0)
+        return false;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) {
+            __real_close(fd);
+            return false;
+        }
+        off += (size_t)w;
+    }
+    __real_close(fd);
+    return true;
+}
+
+static void test_t20_p1_29_powerdown_status_and_cli(const char *tmp_dir)
+{
+    size_t smlen = 0u, dlen = 0u, slen = 0u;
+    uint8_t *sm = build_synth_s5kjn1_sm(1u, false, 0u, &smlen);
+    uint8_t *db = build_synth_default_bin(6u, &dlen);
+    uint8_t *sb = build_synth_sensor_bin(1u, 1u, &slen);
+    xrisp_cdi_raw10_opts_t opts;
+    xrisp_cdi_raw10_diag_t diag;
+    xrisp_cdi_session_t *sess = NULL;
+    char devp[512], sm_path[512], db_path[512], sb_path[512];
+    char out_buf[8192], err_buf[2048];
+    int pd_rc = 0;
+
+    CHK(sm != NULL && db != NULL && sb != NULL);
+    (void)snprintf(devp, sizeof(devp), "%s/%s", tmp_dir, S9_MOCK_DEV_BASE);
+    (void)snprintf(sm_path, sizeof(sm_path), "%s/p1_29_sm.bin", tmp_dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/p1_29_def.bin", tmp_dir);
+    (void)snprintf(sb_path, sizeof(sb_path), "%s/p1_29_sns.bin", tmp_dir);
+    CHK(write_test_blob_file(sm_path, sm, smlen));
+    CHK(write_test_blob_file(db_path, db, dlen));
+    CHK(write_test_blob_file(sb_path, sb, slen));
+    make_small_opts(&opts, sm, smlen, db, dlen, sb, slen);
+
+    /* 1. API: clean capture + clean teardown -> xrisp_cdi_destroy_ex == 0, pd_rc == 0 */
+    mock_reset(true);
+    CHK(xrisp_cdi_open_v4l2(devp, XRISP_BOOT_NORMAL, 500u, &sess) == 0);
+    CHK(xrisp_cdi_capture_raw10_ex(sess, &opts, NULL, 0u, &diag, NULL) == 0);
+    pd_rc = -1;
+    CHK(xrisp_cdi_destroy_ex(sess, &pd_rc) == 0 && pd_rc == 0);
+    CHK(g_m.early_release_violations == 0u && g_m.smmu_event_0x10 == 0u);
+
+    /* 2. API: capture OK + ISP_POWER_DOWN -EIO -> destroy_ex == -EIO & safe order intact */
+    mock_reset(true);
+    g_m.inj_isp_pd_errno = EIO;
+    CHK(xrisp_cdi_open_v4l2(devp, XRISP_BOOT_NORMAL, 500u, &sess) == 0);
+    CHK(xrisp_cdi_capture_raw10_ex(sess, &opts, NULL, 0u, &diag, NULL) == 0);
+    pd_rc = 0;
+    CHK(xrisp_cdi_destroy_ex(sess, &pd_rc) == -EIO && pd_rc == -EIO);
+    CHK(g_m.cbm_rel_user_calls == 0u && g_m.shm_rel_user_calls == 0u);
+    CHK(g_m.free_reg_user_calls == 0u && g_m.msg_unreg_user_calls == 0u);
+    CHK(g_m.early_release_violations == 0u && g_m.smmu_event_0x10 == 0u);
+    CHK(g_m.kbuf_leak == 0u && g_m.kreg_leak == 0u);
+
+    /* 3. API: nested emergency_teardown fails ISP_POWER_DOWN -> destroy_ex still reports -ETIMEDOUT */
+    mock_reset(true);
+    g_m.inj_isp_pd_errno = ETIMEDOUT;
+    CHK(xrisp_cdi_open_v4l2(devp, XRISP_BOOT_NORMAL, 500u, &sess) == 0);
+    g_m.inj_reent_sess = sess;
+    g_m.inj_reent_on_req_poll = true;
+    CHK(xrisp_cdi_capture_raw10_ex(sess, &opts, NULL, 0u, &diag, NULL) == -EBADF);
+    CHK(g_m.reent_fired);
+    pd_rc = 0;
+    CHK(xrisp_cdi_destroy_ex(sess, &pd_rc) == -ETIMEDOUT && pd_rc == -ETIMEDOUT);
+    CHK(g_m.early_release_violations == 0u && g_m.smmu_event_0x10 == 0u);
+
+    /* 4. CLI JSON: clean capture + clean power-down -> rc=0, capture_ok=true, hw_powerdown_ok=true */
+    {
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        cli_rc = run_cli_capture_output(tmp_dir, 15, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 0);
+        CHK(strstr(out_buf, "\"ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":0") != NULL);
+        CHK(g_m.early_release_violations == 0u && g_m.smmu_event_0x10 == 0u);
+    }
+
+    /* 5. CLI JSON: RAW10 capture OK + ISP_POWER_DOWN -EIO -> rc=1, distinct capture vs power-down */
+    {
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        g_m.inj_isp_pd_errno = EIO;
+        cli_rc = run_cli_capture_output(tmp_dir, 15, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "\"ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"error\":\"hardware_powerdown_failed\"") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":-5") != NULL);
+        CHK(strstr(err_buf, "RAW10 capture succeeded") != NULL);
+        CHK(strstr(err_buf, "hardware power-down teardown failed") != NULL);
+        CHK(g_m.cbm_rel_user_calls == 0u && g_m.shm_rel_user_calls == 0u);
+        CHK(g_m.early_release_violations == 0u && g_m.smmu_event_0x10 == 0u);
+    }
+
+    /* 6. CLI text mode: RAW10 capture OK + ISP_POWER_DOWN -ETIMEDOUT -> rc=1, no OK banner */
+    {
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path, NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        g_m.inj_isp_pd_errno = ETIMEDOUT;
+        cli_rc = run_cli_capture_output(tmp_dir, 14, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "CAPTURE-RAW10 OK") == NULL);
+        CHK(strstr(err_buf, "RAW10 capture succeeded") != NULL);
+        CHK(strstr(err_buf, "hardware power-down teardown failed") != NULL);
+    }
+
+    /* 7. CLI JSON: RAW10 capture FAIL (-ENOMEM) + ISP_POWER_DOWN -EIO -> both errors reported */
+    {
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        g_m.inj_alloc_map_fail_nth = 1u;
+        g_m.inj_isp_pd_errno = EIO;
+        cli_rc = run_cli_capture_output(tmp_dir, 15, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "\"ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":-12") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":-5") != NULL);
+        CHK(strstr(err_buf, "capture-raw10 failed") != NULL);
+        CHK(strstr(err_buf, "hardware power-down teardown also failed") != NULL);
+    }
+
+    /* 8 (B5): API capture OK + SENSOR_POWER_DOWN -EIO -> capture_rc==0, destroy_detail/ex report -EIO */
+    {
+        int sns_pd_rc = 0;
+        int isp_pd_rc = 0;
+        xrisp_cdi_raw10_opts_t popts = opts;
+        popts.power_sensor = 1u;
+
+        mock_reset(true);
+        g_m.inj_sensor_pd_errno = EIO;
+        CHK(xrisp_cdi_open_v4l2(devp, XRISP_BOOT_NORMAL, 500u, &sess) == 0);
+        CHK(xrisp_cdi_capture_raw10_ex(sess, &popts, NULL, 0u, &diag, NULL) == 0);
+        CHK(diag.sensor_power_down_sent == 1u && diag.power_down_rc == -EIO);
+        CHK(xrisp_cdi_destroy_detail(sess, &sns_pd_rc, &isp_pd_rc) == -EIO);
+        CHK(sns_pd_rc == -EIO && isp_pd_rc == 0);
+
+        /* Also verify combined sensor (-EIO) + ISP (-ETIMEDOUT) power-down errors stay independent */
+        mock_reset(true);
+        g_m.inj_sensor_pd_errno = EIO;
+        g_m.inj_isp_pd_errno = ETIMEDOUT;
+        CHK(xrisp_cdi_open_v4l2(devp, XRISP_BOOT_NORMAL, 500u, &sess) == 0);
+        CHK(xrisp_cdi_capture_raw10_ex(sess, &popts, NULL, 0u, &diag, NULL) == 0);
+        CHK(diag.sensor_power_down_sent == 1u && diag.power_down_rc == -EIO);
+        sns_pd_rc = 0;
+        isp_pd_rc = 0;
+        CHK(xrisp_cdi_destroy_detail(sess, &sns_pd_rc, &isp_pd_rc) == -EIO);
+        CHK(sns_pd_rc == -EIO && isp_pd_rc == -ETIMEDOUT);
+    }
+
+    /* 9 (B5): CLI JSON capture OK + SENSOR_POWER_DOWN -EIO + ISP OK -> rc=1, capture_ok=true, hw_powerdown_ok=false */
+    {
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--power-sensor",
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        g_m.inj_sensor_pd_errno = EIO;
+        cli_rc = run_cli_capture_output(tmp_dir, 16, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "\"ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"error\":\"hardware_powerdown_failed\"") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":-5") != NULL);
+        CHK(strstr(out_buf, "\"sensor_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"sensor_powerdown_err\":-5") != NULL);
+        CHK(strstr(out_buf, "\"isp_powerdown_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"isp_powerdown_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"file_write_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"file_write_err\":0") != NULL);
+    }
+
+    /* 10 (B5): CLI JSON capture OK + file write fail + power-down OK -> capture_ok=true & hw_powerdown_ok=true preserved! */
+    {
+        char bad_out[560];
+        (void)snprintf(bad_out, sizeof(bad_out), "%s/no_such_subdir_b5/frame.raw", tmp_dir);
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--power-sensor",
+            (char *)"--out-raw", bad_out,
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        cli_rc = run_cli_capture_output(tmp_dir, 18, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "\"ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"error\":\"write_raw_failed\"") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"sensor_powerdown_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"isp_powerdown_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"file_write_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"file_write_err\":-2") != NULL);
+    }
+
+    /* 11 (B5): CLI JSON capture OK + file write fail + sensor (-EIO) & ISP (-ETIMEDOUT) power-down fail -> all 4 states exact! */
+    {
+        char bad_out[560];
+        (void)snprintf(bad_out, sizeof(bad_out), "%s/no_such_subdir_b5/frame2.raw", tmp_dir);
+        char *argv[] = {
+            (char *)"xrisp-raw-ctl", (char *)"capture-raw10",
+            (char *)"--v4l2", devp,
+            (char *)"--width", (char *)"64", (char *)"--height", (char *)"48",
+            (char *)"--sensormodule", sm_path,
+            (char *)"--default-tuning-bin", db_path,
+            (char *)"--sensor-tuning-bin", sb_path,
+            (char *)"--power-sensor",
+            (char *)"--out-raw", bad_out,
+            (char *)"--json", NULL
+        };
+        int cli_rc;
+        mock_reset(true);
+        g_m.inj_sensor_pd_errno = EIO;
+        g_m.inj_isp_pd_errno = ETIMEDOUT;
+        cli_rc = run_cli_capture_output(tmp_dir, 18, argv, out_buf, sizeof(out_buf),
+                                        err_buf, sizeof(err_buf));
+        CHK(cli_rc == 1);
+        CHK(strstr(out_buf, "\"ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"error\":\"write_raw_failed\"") != NULL);
+        CHK(strstr(out_buf, "\"capture_ok\":true") != NULL);
+        CHK(strstr(out_buf, "\"capture_err\":0") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"hw_powerdown_err\":-5") != NULL);
+        CHK(strstr(out_buf, "\"sensor_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"sensor_powerdown_err\":-5") != NULL);
+        CHK(strstr(out_buf, "\"isp_powerdown_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"isp_powerdown_err\":-110") != NULL);
+        CHK(strstr(out_buf, "\"file_write_ok\":false") != NULL);
+        CHK(strstr(out_buf, "\"file_write_err\":-2") != NULL);
+    }
+
+    mock_reset(false);
+    (void)unlink(sm_path);
+    (void)unlink(db_path);
+    (void)unlink(sb_path);
+    free(sb);
+    free(db);
+    free(sm);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp_dir = (argc > 1 && argv[1][0] != '\0') ? argv[1] : ".ut_s9_tmp";
@@ -5498,6 +5869,7 @@ int main(int argc, char **argv)
     test_t17_tuning_reloc_and_hal_meta_guards(tmp_dir);
     test_t18_wdma_stride_mss_cbp_and_plain16_completion(tmp_dir);
     test_t19_step10_4cam_i3c_align64_ois_and_dng(tmp_dir);
+    test_t20_p1_29_powerdown_status_and_cli(tmp_dir);
 
     fd_after = count_open_fds();
     fd_delta = (fd_before >= 0 && fd_after >= 0) ? (fd_after - fd_before) : 0;

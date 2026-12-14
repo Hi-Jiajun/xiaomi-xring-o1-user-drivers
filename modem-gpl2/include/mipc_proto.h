@@ -247,9 +247,42 @@ void mipc_session_destroy(mipc_session_table_t *tbl);
 int mipc_session_begin(mipc_session_table_t *tbl, uint8_t sim_ps_id, uint16_t msg_id,
                        int client_fd, uint32_t client_seq,
                        uint64_t now_ms, uint64_t timeout_ms, uint16_t *out_txid);
-/* Completes and removes matching txid (returns 0 on hit, -ENOENT otherwise) */
+/* Completes and removes matching txid (rollback helper; returns 0 on hit, -ENOENT otherwise) */
 int mipc_session_complete(mipc_session_table_t *tbl, uint16_t txid,
                           mipc_pending_tx_t *out_tx);
+/*
+ * Completes and removes a pending transaction ONLY when txid, msg_id, and
+ * sim_ps_id all match the recorded request (non-unsolicited). On msg_id or
+ * sim_ps_id mismatch, preserves the active slot intact and returns -EBADMSG.
+ */
+int mipc_session_complete_match(mipc_session_table_t *tbl, uint16_t txid,
+                                uint16_t msg_id, uint8_t sim_ps_id,
+                                mipc_pending_tx_t *out_tx);
+/*
+ * Checks whether an AT response buffer terminates with a strict canonical
+ * standalone "OK" line bounded by start-of-string / CR / LF and contains no
+ * error result lines (ERROR, +CME ERROR, +CMS ERROR, NO CARRIER, BUSY, etc.).
+ */
+bool mipc_at_response_is_ok(const char *s, size_t len);
+/*
+ * Checks MIPC_T_RESULT (0x0001) on a decoded response frame:
+ *  - returns 0 and sets *out_code=0 on explicit success (u32==0 or strict AT "OK")
+ *  - returns -EIO and sets *out_code!=0 on explicit error result / non-OK AT response
+ *  - returns -ENOENT if no result TLV is present
+ *  - returns -EBADMSG if result TLV is malformed or duplicated
+ */
+int mipc_msg_result_ok(const mipc_decoded_msg_t *msg, uint32_t *out_code);
+/*
+ * Validates a decoded MIPC response against expected (txid, msg_id, sim_ps_id),
+ * rejecting unsolicited frames, non-zero header flags/reserved0, and optionally
+ * requiring an explicit success result code via mipc_msg_result_ok().
+ */
+int mipc_validate_response(const mipc_decoded_msg_t *msg,
+                           uint16_t expected_txid,
+                           uint16_t expected_msg_id,
+                           uint8_t expected_sim_ps_id,
+                           bool require_ok_result,
+                           uint32_t *out_result_code);
 /* Expires all requests with deadline_ms <= now_ms; returns count expired */
 size_t mipc_session_expire(mipc_session_table_t *tbl, uint64_t now_ms,
                            mipc_pending_tx_t *expired_out, size_t max_out);

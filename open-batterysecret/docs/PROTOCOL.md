@@ -45,7 +45,10 @@ material is stored or reproduced anywhere in this repository.
 
 ## 3. Event Loop and Zero Deep-Sleep Wakeup Contract
 
-- `open-batterysecret` opens a non-blocking `NETLINK_KOBJECT_UEVENT` socket (`nl_groups = 1`) and a self-pipe for `SIGINT`/`SIGTERM`/`SIGUSR1`.
+- `open-batterysecret` opens a non-blocking `NETLINK_KOBJECT_UEVENT` socket (`nl_groups = 1`), an independent `volatile sig_atomic_t` stop/snapshot flag pair, and a self-pipe for `SIGINT`/`SIGTERM`/`SIGUSR1` (so even a full/failing signal pipe never loses a stop request).
+- All wait and poll intervals enforce explicit hard upper bounds at both CLI parsing and `obs_config_validate()` (`--debounce-ms` and `--fg-wait-ms` in `[0..5000] ms`, `--vdm-poll-ms` and `--dr-swap-poll-ms` in `[1..1000] ms`), and every active wait loop bounds sleeps by remaining `CLOCK_MONOTONIC` deadline and exits immediately on `EINTR` or stop request without unbounded re-sleep.
+- Before releasing the singleton lockfile and zeroizing key material, the daemon executes `obs_engine_shutdown_handoff()`: it NEVER clears `wired_chg_curr = 0` under load; release occurs only after confirming physical unplug or `verified == 0` with no pending `verify_process` clear, while active high-power sessions confirm/retain effective conservative OCP thermal limit protection (or confirm safe demotion to `verified == 0` if enforcement fails).
+- Startup and event handler return codes are never discarded: `--once` propagates non-zero exit status on failure, and daemon mode records failure counters/reasons and schedules bounded retries.
 - When idle (`debounce_armed == false`), the main loop blocks indefinitely in `poll(pfds, 2, -1)`.
 - If the kernel drops a uevent burst (`POLLERR` / `ENOBUFS`), the loop clears `SO_ERROR`, schedules one bounded resync pass, and returns cleanly to `poll(-1)` without spin-looping.
 - Incoming uevents are filtered strictly in memory before arming the edge debounce timer (default `80ms`, bounded anti-starvation ceiling `max(4 * debounce_ms, 500ms)`):
@@ -72,7 +75,7 @@ the exact payload order and 20-byte HMAC input layout:
 | 5b | Verify | Local HMAC-SHA256 | - | Build 20B message `challenge_16B (wire order) \|\| adapter_id_be_4B` (verified against `.text` `0x5ee8..0x6038`, `0x6298`, `0x5584..0x5790`: `0xc334` holds the `cmd=5` random challenge, `rev32` restores wire byte order, and 4B BE `adapter_id` is appended); compute `HMAC-SHA256(key[slot], 32, msg_20B, 20)` and constant-time compare `hmac[0..15]` against `adapter_auth[0..15]` |
 | 6 | `8` (`REVERSE_AUTHEN`) | Skipped on `dijun` | 1000ms | `dijun` sets `reverse_authentication = 0` by default; optional `--reverse-auth` requires an external PD key (fails closed otherwise) and follows stock order `cmd=6 (1000ms) -> cmd=8 (1000ms, verify reply "8,1") -> cmd=7 (500ms)` |
 | 7 | `7` (`REMOVE_COMPENSATION`) | `7,01000000` | 500ms | Pure plaintext cable impedance compensation release |
-| 8 | `6` (`VERIFIED`) | `6,01000000` | 500ms | Pure plaintext adapter unlock command (fail-closed on `106,Null` NAK) |
+| 8 | `6` (`VERIFIED`) | `6,01000000` | 500ms | Pure plaintext adapter unlock command (fail-closed on any non-`OBS_VDM_OK` status, including `106,Null` NAK and `OBS_VDM_TIMEOUT`) |
 | 9 | Commit | `verify_process = 0` THEN `verified = 1` | - | **Strict order required** (see Section 4.2) |
 
 ### 4.2 Critical Ordering Rule (`ex_pd_protocol`)
@@ -80,7 +83,14 @@ the exact payload order and 20-byte HMAC input layout:
 In `ex_pd_protocol`, writing `verified = 1` invokes `pd_set_usbpd_verifed(1)` ->
 `pd_get_cap(info, XM_PD_APDO_REGAIN)`. That kernel helper immediately returns
 `-1` whenever `info->verify_process != 0`. Therefore, `open-batterysecret`
-ALWAYS writes `verify_process = 0` strictly BEFORE writing `verified = 1`.
+ALWAYS writes `verify_process = 0` strictly BEFORE writing `verified = 1`, verifies
+that every `verify_process` and `verified` commit write plus post-write readback
+succeeded (`rc == 0`, with no `-ENOENT` exemption; never writing `verified = 1`,
+releasing an active OCP guard, or counting handshake success when commit or readback
+fails), explicitly distinguishes absent (`-ENOENT`), transient/busy error, and
+confirmed-ready states on `current_state` and `verify_process` probes before starting
+any handshake, and retries clearing its own
+pending `verify_process = 1` on subsequent events once the node is writable again.
 
 ### 4.3 Zero-Key One-Way Probe Mode
 
@@ -114,25 +124,65 @@ Triggered strictly when `wired == 1`, `adapter_svid != 0x2717`, and
    of `cur_max / 4`. Without an FCC reduction, a 65W (`3250mA`) adapter is drawn
    at `3250 + 200 = 3450mA`, tripping adapter OCP.
    - `open-batterysecret` computes:
-     `guarded_fcc_ma = clamp(max_adp_curr_ma * 4 - 800, 2000, 15600)`
-     (so `ibus = guarded_fcc_ma / 4 + 200 = max_adp_curr_ma`, zero OCP).
+     `guarded_fcc_ma = clamp(max_adp_curr_ma * 4 - deduct_ma, 2000, div4_max_fcc_ma)`
+     with platform safety invariants enforced at both CLI parsing and engine init
+     (`deduct_ma >= 800mA`, `2000mA <= div4_max_fcc_ma <= 15600mA`,
+     `div4_min_volt_mv >= 18000mV`, `div4_min_power_w >= 45W`,
+     `3000mA <= div4_ocp_min_curr_ma < div4_uncapped_curr_ma`,
+     `div4_uncapped_curr_ma >= 4200mA`; default `deduct_ma = 800mA`,
+     so `ibus = guarded_fcc_ma / 4 + 200 = max_adp_curr_ma`, zero OCP).
+     Invalid configurations are rejected fail-closed (`rc = 2` on CLI, `-EINVAL` in engine).
    - Writes `guarded_fcc_ma * 1000` uA to
      `/sys/class/xm_power/charger/charger_thermal/wired_chg_curr` **before**
      `verified = 1`.
-   - **Stricter-cap invariant & kernel `sic_init_fcc` survival**: if `wired_chg_curr`
-     already holds a positive value `<= target_ua` before `verified = 1`, it is NEVER raised.
-     However, if kernel `mca_charger_thermal` subsequently raises `sic_init_fcc` above
-     `target_ua` after `MCA_EVENT_CHARGE_TYPE_CHANGE(PD_VERIFY)` (e.g. `6600mA -> 15600mA`),
-     the daemon re-enforces `target_ua` immediately post-`verified = 1` and on subsequent
-     charging uevents without ever raising a real stricter thermal cap.
-   - **Fail-safe & rollback**: if writing `wired_chg_curr` fails, the daemon refuses to
-     promote to `DIV_4` and safely unblocks `DIV_2` instead; if writing `verified = 1`
-     subsequently fails, the applied thermal cap is rolled back immediately.
-   - **Restart resilience**: if the daemon restarts while a 45W-80W generic PPS charger
-     is already marked `verified = 1`, it still enforces the `-800mA` FCC thermal cap.
-   - **Clean restore**: on USB disconnect (if `wired_chg_curr` still equals our
-     applied value), always writes `0` to clear `sic_chg_curr` cleanly rather than
-     persisting a stale pre-auth kernel `sic_init_fcc`.
+   - **Stricter-cap invariant, fail-closed reads & kernel `sic_init_fcc` survival**:
+     if `wired_chg_curr` fails to read, it is NEVER treated as `0`; promotion is blocked
+     immediately while preserving existing safety limits. If `wired_chg_curr` already holds
+     a positive value `<= target_ua` before `verified = 1`, it is NEVER raised. After
+     writing `verified = 1`, the daemon **unconditionally** reads back and re-enforces
+     `wired_chg_curr <= target_ua` immediately (closing the window where kernel
+     `mca_charger_thermal` raises `sic_init_fcc` synchronously on `PD_VERIFY` even when
+     `ocp_guard_active` is already set) as well as on subsequent charging uevents.
+   - **Fail-safe & rollback**: if reading or writing `wired_chg_curr` fails (or post-write
+     readback fails/mismatches), the daemon refuses to promote to `DIV_4` and safely unblocks
+     `DIV_2` instead while scheduling bounded retry; once the `wired_chg_curr` write itself
+     succeeds, recoverable guard tracking (`ocp_guard_active`, initial `ocp_guard_prev_ua`,
+     and `ocp_guard_applied_ua`) is latched immediately before readback verification so a
+     post-write readback failure or mismatch still returns a negative error with
+     `retry_needed = true` while guaranteeing subsequent demotion or high-SOC recovery paths
+     cannot skip restoring `ocp_guard_prev_ua`; if writing `verified = 1` or post-commit
+     readback verification fails, it immediately demotes back to `verified = 0` and rolls
+     back the thermal cap cleanly (retaining guard state and `retry_needed = true` until
+     restore write + readback confirm or an external stricter cap is observed).
+   - **Restart resilience & missing-`caps_info` fail-closed (never swallow faults)**:
+     - On any `PD_PPS` authentication/renewal path — whether `verified = 1` (daemon restart),
+       `verified = 0` (fresh plug-in or subsequent retry after demotion from `verified = 1`,
+       including when `SOC > max_unlock_soc_pct`), or an already-handled `DIV_2` / `DIV_4`
+       refresh pass — if `caps_info` is unreadable, header-only (zero valid `remote_src_cap`
+       entries), or truncated/corrupted (`!has_caps_info`), the daemon withdraws any prior
+       `session_handled` flag, NEVER sets `session_handled = true` or `retry_needed = false`,
+       and NEVER promotes `verified = 1` or `verify_process = 1`; it applies/maintains the most
+       conservative `DIV_4` OCP cap (or demotes/confirms `verified = 0` if thermal enforcement
+       fails), keeps pending recovery state, schedules bounded retry, and returns the error.
+       Once a valid non-empty `caps_info` arrives, temporary conservative caps are cleanly
+       released (with readback verification) if the adapter is uncapped 5A `DIV_4`,
+       `DIV_2`-only, or blocked from starting a new unlock by high SOC while `verified = 0`.
+     - If the daemon restarts while `verified = 1` on a 45W-80W generic PPS charger and OCP
+       guard application/readback fails, the daemon NEVER sets `session_handled`; it demotes
+       into a confirmed conservative non-`DIV_4` state (`verified = 0`) when possible (or keeps
+       `ocp_guard_required_ua` pending), schedules bounded retry, and returns the error.
+   - **Tri-state online / USB-type fault retention & verified restore**: wired online uses
+     an explicit tri-state (`ONLINE` / `OFFLINE` / `UNKNOWN`). Primary `adapter_online`
+     presence is probed at init and latched on first non-`ENOENT` access so a runtime
+     primary-node disappearance (`-ENOENT`) is treated as `UNKNOWN` rather than trusting
+     fallback `usb/online == 0` as unplug. Transient online or USB-type read errors (and
+     `Unknown` type) NEVER revoke an active OCP guard; the daemon keeps enforcing the
+     stricter cap and performs bounded retries. During `release_ocp_thermal_guard()`,
+     an externally set strictly stricter limit (`0 < cur_ua < applied_ua` and stricter
+     than `restore_ua`) is preserved explicitly; in all other cases (including externally
+     raised `cur_ua > applied_ua`), internal guard state is cleared ONLY after both the
+     restore write (`0` on disconnect, `prev_ua` on rollback) and readback verification
+     confirm `verify_ua == restore_ua`.
 4. **11V/5A `DIV_2`-only generic PPS (or `< 3000mA` 20V PPS)**:
    Keeps `verified = 0` and actively writes `verify_process = 0` so the kernel
    receives `MCA_EVENT_CHARGE_VERIFY_PROCESS_END` immediately instead of stalling
@@ -140,5 +190,8 @@ Triggered strictly when `wired == 1`, `adapter_svid != 0x2717`, and
 5. **Late negotiation upgrade**:
    If an adapter initially enumerates as `USB_PD`/`PD` or `DIV_2` (or prematurely enters
    generic PPS before `Discover SVIDs` exposes `0x2717` or before `caps_info` populates
-   `DIV_4` APDOs), a subsequent uevent cleanly releases any temporary generic-PPS OCP
-   guard and runs the upgraded `0x2717` or `DIV_4` state machine.
+   `DIV_4` APDOs), a subsequent uevent runs the upgraded `0x2717` or `DIV_4` state machine.
+   On late `0x2717` arrival with an active generic-PPS OCP guard, pre-handshake guard release
+   is permitted ONLY after explicitly confirming `verified == 0`; while `verified != 0` (or
+   unreadable) the guard is retained and re-enforced (including across high-SOC blocks without
+   clearing `retry_needed`) until the `0x2717` UVDM handshake succeeds or confirms `verified == 0`.
