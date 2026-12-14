@@ -233,6 +233,13 @@ class TIM_VX_XRING_API XringNnrtDmaBufTensorHandle : public ITensorHandle {
   bool     IsGuard4kEnabled() const { return buf_info_.guard_4k; }
   uint32_t MapFlags() const { return buf_info_.map_flags; }
   uint32_t IommuProt() const { return buf_info_.iommu_prot; }
+  uint32_t VipDa() const { return buf_info_.vip_da; }
+  uint32_t McuDa() const { return buf_info_.mcu_da; }
+  std::shared_ptr<XringNnrtDevice> OwnerDevice() const { return dev_; }
+  uint64_t OwnerSessionId() const { return owner_session_id_; }
+  bool     HasBackingId() const { return has_backing_id_; }
+  uint64_t BackingDev() const { return backing_dev_; }
+  uint64_t BackingIno() const { return backing_ino_; }
 
  private:
   friend class XringNnrtExecutable;
@@ -243,16 +250,20 @@ class TIM_VX_XRING_API XringNnrtDmaBufTensorHandle : public ITensorHandle {
                               uint32_t offset,
                               uint32_t data_length,
                               bool is_dmabuf,
-                              std::vector<uint8_t> host_backing);
+                              const struct xring_npu_dmabuf& owned_dmabuf);
 
   std::shared_ptr<XringNnrtDevice> dev_;
+  uint64_t owner_session_id_ = 0u;
   struct xring_npu_buf_info buf_info_{};
+  struct xring_npu_dmabuf owned_dmabuf_{-1, 0u, nullptr};
   int32_t owned_dup_fd_ = -1;
   int32_t mapped_fd_ = -1;
   uint32_t offset_ = 0;
   uint32_t data_length_ = 0;
   bool is_dmabuf_ = false;
-  std::vector<uint8_t> host_backing_;
+  bool has_backing_id_ = false;
+  uint64_t backing_dev_ = 0u;
+  uint64_t backing_ino_ = 0u;
 };
 
 class TIM_VX_XRING_API XringNnrtExecutable : public IExecutable {
@@ -272,7 +283,7 @@ class TIM_VX_XRING_API XringNnrtExecutable : public IExecutable {
   bool Verify() override;
   bool IsXringNnrtExecutable() const override { return true; }
 
-  /* Host-backed fallback tensor allocation (maps virtual buffer handle when needed). */
+  /* Real DMA-BUF tensor allocation (fails closed on POSIX without synthetic fallback). */
   std::shared_ptr<ITensorHandle> AllocateTensor(
       const TensorSpec& tensor_spec, void* data = nullptr, uint32_t size = 0) override;
 
@@ -294,6 +305,9 @@ class TIM_VX_XRING_API XringNnrtExecutable : public IExecutable {
   int  LastError() const { return last_err_; }
   const struct xring_npu_job_info& LastJobInfo() const { return last_job_; }
   const struct xring_npu_nbg_info& NbgInfo() const { return nbg_info_; }
+  std::shared_ptr<XringNnrtDevice> OwnerDevice() const { return dev_; }
+  uint64_t OwnerSessionId() const { return owner_session_id_; }
+  bool IsValid() const;
 
  private:
   friend class XringNnrtExecutor;
@@ -303,6 +317,7 @@ class TIM_VX_XRING_API XringNnrtExecutable : public IExecutable {
                       const struct xring_npu_nbg_info& info);
 
   std::shared_ptr<XringNnrtDevice> dev_;
+  uint64_t owner_session_id_ = 0u;
   struct xring_npu_nnrt_prepared_model* prepared_ = nullptr;
   struct xring_npu_nbg_info nbg_info_{};
   struct xring_npu_job_info last_job_{};
@@ -342,6 +357,7 @@ class TIM_VX_XRING_API XringNnrtExecutor : public IExecutor,
   std::vector<char> CompileToBinary(const std::shared_ptr<Graph>& graph) override;
 
   int LastError() const { return last_err_; }
+  size_t PendingTaskCount() const { return owned_tasks_.size(); }
 
  private:
   friend class XringNnrtDevice;
@@ -358,6 +374,7 @@ class TIM_VX_XRING_API XringNnrtExecutor : public IExecutor,
       enum xring_npu_nnrt_priority priority);
 
   std::shared_ptr<XringNnrtDevice> xring_dev_;
+  std::vector<std::shared_ptr<IExecutable>> owned_tasks_;
   int last_err_ = 0;
 };
 
@@ -382,12 +399,15 @@ class TIM_VX_XRING_API XringNnrtDevice : public IDevice,
   bool ProbeDeviceInfo(struct xring_npu_device_info* out_info) const;
   struct xring_npu_nnrt_device* RawNnrtDevice() const { return nnrt_dev_; }
   struct xring_npu_session* RawSession() const;
+  uint64_t SessionId() const;
+  bool IsMockSession() const;
   int LastError() const { return last_err_; }
 
  private:
   XringNnrtDevice(struct xring_npu_nnrt_device* dev, uint32_t cores);
 
   struct xring_npu_nnrt_device* nnrt_dev_ = nullptr;
+  uint64_t session_id_ = 0u;
   int last_err_ = 0;
 };
 

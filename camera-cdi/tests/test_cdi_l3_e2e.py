@@ -1376,6 +1376,8 @@ def main() -> int:
     assert s9_mk.returncode == 0, f"{s9_mk.stdout} {s9_mk.stderr}"
     j9_mk = json.loads(s9_mk.stdout)
     assert j9_mk["ok"] is True and j9_mk["stage"] == "DONE"
+    assert j9_mk["capture_ok"] is True and j9_mk["capture_err"] == 0
+    assert j9_mk["hw_powerdown_ok"] is True and j9_mk["hw_powerdown_err"] == 0
     assert j9_mk["partial_meta_done_count"] == 2 and j9_mk["got_request_done"] is True
     assert j9_mk["request_done_status"] == 0 and j9_mk["request_done_pipe_id"] == 3
     assert j9_mk["reserved_buf_size_fw"] == 300

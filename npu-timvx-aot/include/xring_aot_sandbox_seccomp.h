@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifndef XRING_AOT_API
 #if defined(__GNUC__) || defined(__clang__)
@@ -141,15 +142,39 @@ struct xring_aot_launch_cfg {
 };
 
 struct xring_aot_launch_result {
-    int      exit_code;        /* 0 on success, -1 if killed by signal */
-    int      term_signal;      /* signal number if killed, else 0 */
-    bool     timed_out;        /* true if wall timeout tripped SIGKILL */
-    bool     landlock_enforced;/* true if kernel Landlock LSM confined child FS */
-    bool     vpmn_valid;       /* true if output passed VPMN + zero-XCRC check */
-    bool     sidecar_written;  /* true if atomic .sha256 sidecar succeeded */
+    int      exit_code;              /* 0 on success, -1 if killed by signal */
+    int      term_signal;            /* signal number if killed, else 0 */
+    int      cleanup_rc;             /* 0 if staged temp cleaned/published; negative errno on unlink failure */
+    bool     timed_out;              /* true if wall timeout tripped SIGKILL */
+    bool     landlock_abi_available; /* true if host kernel advertises Landlock ABI >= 1 */
+    int      landlock_abi_version;   /* host kernel Landlock ABI version (0 if unavailable) */
+    bool     landlock_enforced;      /* true ONLY after child ack confirms policy applied */
+    bool     output_fresh;           /* true iff fresh output artifact was created in this run */
+    bool     vpmn_valid;             /* true if output passed VPMN + zero-XCRC check */
+    bool     sidecar_written;        /* true if atomic .sha256 sidecar succeeded */
     uint64_t output_bytes;
     char     output_sha256[65];
     char     error_detail[160];
+};
+
+struct stat;
+
+/*
+ * Optional filesystem/syscall ops table for deterministic fault-injection testing
+ * of stage allocation, zero-gap hardlink backup, atomic renameat publish, and rollback.
+ * Pass NULL (or call xring_aot_launcher_run) in production to invoke POSIX syscalls directly.
+ */
+struct xring_aot_fs_ops {
+    void *user;
+    uid_t (*geteuid_fn)(void *user);
+    int   (*fchown_fn)(int fd, uid_t uid, gid_t gid, void *user);
+    int   (*fstat_fn)(int fd, struct stat *st, void *user);
+    int   (*close_fn)(int fd, void *user);
+    int   (*unlinkat_fn)(int dirfd, const char *path, int flags, void *user);
+    int   (*linkat_fn)(int olddirfd, const char *oldpath,
+                       int newdirfd, const char *newpath, int flags, void *user);
+    int   (*renameat_fn)(int olddirfd, const char *oldpath,
+                         int newdirfd, const char *newpath, void *user);
 };
 
 /* Audit launch config Fail-Closed before fork() (0 iff compliant). */
@@ -159,6 +184,11 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
 /* Execute isolated one-shot AOT worker, enforce timeout/rlimits/seccomp, seal sidecar. */
 XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
                                          struct xring_aot_launch_result *out_res);
+
+/* Execute isolated one-shot AOT worker with optional injectable fs ops (NULL -> POSIX). */
+XRING_AOT_API int xring_aot_launcher_run_with_ops(const struct xring_aot_launch_cfg *cfg,
+                                                  const struct xring_aot_fs_ops *ops,
+                                                  struct xring_aot_launch_result *out_res);
 
 #ifdef __cplusplus
 }

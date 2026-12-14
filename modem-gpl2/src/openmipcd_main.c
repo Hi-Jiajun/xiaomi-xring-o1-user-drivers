@@ -428,8 +428,7 @@ int main(int argc, char **argv)
                     st.rx_bad_frames++;
                     continue;
                 }
-                if (decoded->hdr.txid == MIPC_TXID_UNSOL ||
-                    mipc_msg_is_unsolicited(decoded->hdr.msg_id)) {
+                if (mipc_msg_is_unsolicited(decoded->hdr.msg_id)) {
                     st.rx_ind_frames++;
                     for (size_t i = 0u; i < MAX_IPC_CLIENTS; i++) {
                         if (clients[i].fd >= 0 && clients[i].subscribed) {
@@ -439,14 +438,53 @@ int main(int argc, char **argv)
                                                        0u, io_buf, (uint32_t)r);
                         }
                     }
+                } else if (decoded->hdr.txid == 0u || decoded->hdr.txid == MIPC_TXID_UNSOL ||
+                           decoded->hdr.hdr_flags != 0u || decoded->hdr.reserved0 != 0u) {
+                    /* Abnormal response header must never consume a pending transaction */
+                    st.rx_bad_frames++;
                 } else {
+                    uint32_t res_code = 0u;
+                    int rchk = mipc_msg_result_ok(decoded, &res_code);
+                    if (rchk != 0) {
+                        /*
+                         * B6 (P1-30): Every solicited response MUST carry an
+                         * explicit, well-formed, successful MIPC_T_RESULT
+                         * (0x0001) TLV (numeric u32==0 or canonical AT "OK").
+                         * Never forward missing/malformed/error responses as a
+                         * successful MODEM_IPC_FLAG_RESP. On exact (txid,
+                         * msg_id, sim_ps_id) match, immediately reject with
+                         * MODEM_IPC_FLAG_ERROR; mismatched frames leave any
+                         * pending transaction intact.
+                         */
+                        mipc_pending_tx_t ptx;
+                        int mrc = mipc_session_complete_match(&sessions,
+                                                              decoded->hdr.txid,
+                                                              decoded->hdr.msg_id,
+                                                              decoded->hdr.sim_ps_id,
+                                                              &ptx);
+                        st.rx_bad_frames++;
+                        if (mrc == 0 && client_fd_alive(clients, ptx.client_fd)) {
+                            int32_t err = (rchk == -EIO) ? -EIO : -EBADMSG;
+                            send_err_reply(ptx.client_fd, OPENMIPC_IPC_RAW_TX,
+                                           ptx.client_seq, err);
+                        }
+                        continue;
+                    }
                     mipc_pending_tx_t ptx;
-                    if (mipc_session_complete(&sessions, decoded->hdr.txid, &ptx) == 0 &&
-                        client_fd_alive(clients, ptx.client_fd)) {
-                        (void)modem_ipc_send_frame(ptx.client_fd, OPENMIPC_IPC_MAGIC,
-                                                   OPENMIPC_IPC_RAW_TX,
-                                                   MODEM_IPC_FLAG_RESP,
-                                                   ptx.client_seq, io_buf, (uint32_t)r);
+                    int mrc = mipc_session_complete_match(&sessions,
+                                                          decoded->hdr.txid,
+                                                          decoded->hdr.msg_id,
+                                                          decoded->hdr.sim_ps_id,
+                                                          &ptx);
+                    if (mrc == 0) {
+                        if (client_fd_alive(clients, ptx.client_fd)) {
+                            (void)modem_ipc_send_frame(ptx.client_fd, OPENMIPC_IPC_MAGIC,
+                                                       OPENMIPC_IPC_RAW_TX,
+                                                       MODEM_IPC_FLAG_RESP,
+                                                       ptx.client_seq, io_buf, (uint32_t)r);
+                        }
+                    } else {
+                        st.rx_bad_frames++;
                     }
                 }
             }
@@ -545,7 +583,9 @@ int main(int argc, char **argv)
                 ssize_t w = modem_ep_send_msg(&ep, io_buf, (size_t)ih.payload_len);
                 if (w < 0) {
                     if (!unsol) {
-                        (void)mipc_session_complete(&sessions, txid, NULL);
+                        (void)mipc_session_complete_match(&sessions, txid,
+                                                          decoded->hdr.msg_id,
+                                                          decoded->hdr.sim_ps_id, NULL);
                     }
                     send_err_reply(cfd, OPENMIPC_IPC_RAW_TX, ih.seq, (int32_t)w);
                     if (w == -EPIPE || w == -ECONNRESET || w == -ENODEV) {

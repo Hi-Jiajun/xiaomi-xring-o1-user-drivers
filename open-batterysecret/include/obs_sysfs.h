@@ -99,6 +99,7 @@ typedef struct {
 } obs_keyset_t;
 
 int obs_join_sysroot(char *out, size_t out_cap, const char *sysroot, const char *rel);
+int obs_sysfs_probe_exists(const char *sysroot, const char *rel, bool *out_exists);
 
 int obs_sysfs_read_str(const char *sysroot, const char *rel,
                        char *buf, size_t cap, obs_io_stats_t *stats);

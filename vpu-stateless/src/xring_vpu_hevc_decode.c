@@ -1803,6 +1803,107 @@ static bool nal_is_slnr(uint8_t nt)
  * When full_irap_check is true, validates the entire IRAP I-slice header
  * through byte_alignment() and ensures >=1 payload byte remains.
  */
+static int parse_slice_tail_and_align(const struct xring_vpu_hevc_sps *sps,
+                                      const struct xring_vpu_hevc_pps *pps,
+                                      struct hevc_bitreader *br,
+                                      size_t rbsp_len,
+                                      bool rbsp_truncated,
+                                      bool implicit_vc9000e_dbf_override,
+                                      struct xring_vpu_hevc_slice *out_sl)
+{
+    int rc;
+
+    out_sl->deblocking_filter_override_flag = 0u;
+    out_sl->slice_deblocking_filter_disabled_flag = pps->pps_deblocking_filter_disabled_flag;
+    out_sl->slice_beta_offset_div2 = pps->pps_beta_offset_div2;
+    out_sl->slice_tc_offset_div2 = pps->pps_tc_offset_div2;
+    out_sl->slice_loop_filter_across_slices_enabled_flag = 0u;
+
+    if (implicit_vc9000e_dbf_override) {
+        /*
+         * VC9000E hw with swreg[5][9:8] == 2'b01 omits the 1-bit
+         * deblocking_filter_override_flag when emitting slice headers even
+         * though PPS sets deblocking_filter_override_enabled_flag=1, writing the
+         * override body directly before slice_loop_filter_across_slices and
+         * byte_alignment(). Keep all trailing alignment and payload checks strict.
+         */
+        out_sl->deblocking_filter_override_flag = 1u;
+    } else if (pps->deblocking_filter_override_enabled_flag) {
+        rc = br_read_bit(br, &out_sl->deblocking_filter_override_flag);
+        if (rc != 0)
+            return rc;
+    }
+    if (out_sl->deblocking_filter_override_flag) {
+        rc = br_read_bit(br, &out_sl->slice_deblocking_filter_disabled_flag);
+        if (rc != 0)
+            return rc;
+        if (!out_sl->slice_deblocking_filter_disabled_flag) {
+            int32_t b_off = 0;
+            int32_t t_off = 0;
+            rc = br_read_se(br, &b_off);
+            if (rc == 0)
+                rc = br_read_se(br, &t_off);
+            if (rc != 0 || b_off < -6 || b_off > 6 || t_off < -6 || t_off > 6)
+                return -EBADMSG;
+            out_sl->slice_beta_offset_div2 = (int8_t)b_off;
+            out_sl->slice_tc_offset_div2 = (int8_t)t_off;
+        }
+    }
+
+    if (pps->pps_loop_filter_across_slices_enabled_flag &&
+        (out_sl->slice_sao_luma_flag || out_sl->slice_sao_chroma_flag ||
+         !out_sl->slice_deblocking_filter_disabled_flag)) {
+        rc = br_read_bit(br, &out_sl->slice_loop_filter_across_slices_enabled_flag);
+        if (rc != 0)
+            return rc;
+    } else {
+        out_sl->slice_loop_filter_across_slices_enabled_flag =
+            pps->pps_loop_filter_across_slices_enabled_flag;
+    }
+
+    if (pps->tiles_enabled_flag || pps->entropy_coding_sync_enabled_flag) {
+        uint32_t num_ep = 0u;
+        uint32_t max_ep = (sps->pic_height_in_ctbs > 0u) ? (sps->pic_height_in_ctbs - 1u) : 0u;
+
+        rc = br_read_ue(br, &num_ep);
+        if (rc != 0 || num_ep > max_ep)
+            return -EBADMSG;
+        if (num_ep > 0u) {
+            uint32_t off_len_m1 = 0u;
+            uint32_t i;
+            rc = br_read_ue(br, &off_len_m1);
+            if (rc != 0 || off_len_m1 > 31u)
+                return -EBADMSG;
+            for (i = 0u; i < num_ep; i++) {
+                uint32_t ep_off = 0u;
+                rc = br_read_bits(br, off_len_m1 + 1u, &ep_off);
+                if (rc != 0)
+                    return rc;
+            }
+        }
+    }
+
+    if (pps->slice_segment_header_extension_present_flag) {
+        uint32_t ext_len = 0u;
+        rc = br_read_ue(br, &ext_len);
+        if (rc != 0 || ext_len > HEVC_MAX_SLICE_HDR_EXT_BYTES)
+            return -EBADMSG;
+        rc = br_skip_bits(br, (size_t)ext_len * 8u);
+        if (rc != 0)
+            return rc;
+    }
+
+    rc = br_read_byte_alignment(br);
+    if (rc != 0)
+        return rc;
+
+    /* At least 1 byte of CABAC slice payload must follow the aligned header. */
+    if (!rbsp_truncated && (br->bit_pos >> 3) >= rbsp_len)
+        return -EBADMSG;
+
+    return 0;
+}
+
 static int parse_slice_header_common(const struct hevc_parse_scratch *sc,
                                      uint8_t nal_type,
                                      uint8_t layer_id,
@@ -2107,82 +2208,20 @@ static int parse_slice_header_common(const struct hevc_parse_scratch *sc,
         out_sl->slice_cr_qp_offset = (int8_t)cr_off;
     }
 
-    out_sl->slice_deblocking_filter_disabled_flag = pps->pps_deblocking_filter_disabled_flag;
-    out_sl->slice_beta_offset_div2 = pps->pps_beta_offset_div2;
-    out_sl->slice_tc_offset_div2 = pps->pps_tc_offset_div2;
+    {
+        struct hevc_bitreader saved_br = br;
 
-    if (pps->deblocking_filter_override_enabled_flag) {
-        rc = br_read_bit(&br, &out_sl->deblocking_filter_override_flag);
-        if (rc != 0)
-            return rc;
-    }
-    if (out_sl->deblocking_filter_override_flag) {
-        rc = br_read_bit(&br, &out_sl->slice_deblocking_filter_disabled_flag);
-        if (rc != 0)
-            return rc;
-        if (!out_sl->slice_deblocking_filter_disabled_flag) {
-            int32_t b_off = 0;
-            int32_t t_off = 0;
-            rc = br_read_se(&br, &b_off);
-            if (rc == 0)
-                rc = br_read_se(&br, &t_off);
-            if (rc != 0 || b_off < -6 || b_off > 6 || t_off < -6 || t_off > 6)
-                return -EBADMSG;
-            out_sl->slice_beta_offset_div2 = (int8_t)b_off;
-            out_sl->slice_tc_offset_div2 = (int8_t)t_off;
+        rc = parse_slice_tail_and_align(sps, pps, &br, rbsp_len, rbsp_truncated, false, out_sl);
+        if (rc == -EBADMSG &&
+            pps->deblocking_filter_control_present_flag != 0u &&
+            pps->deblocking_filter_override_enabled_flag != 0u &&
+            out_sl->deblocking_filter_override_flag == 0u) {
+            br = saved_br;
+            rc = parse_slice_tail_and_align(sps, pps, &br, rbsp_len, rbsp_truncated, true, out_sl);
         }
-    }
-
-    if (pps->pps_loop_filter_across_slices_enabled_flag &&
-        (out_sl->slice_sao_luma_flag || out_sl->slice_sao_chroma_flag ||
-         !out_sl->slice_deblocking_filter_disabled_flag)) {
-        rc = br_read_bit(&br, &out_sl->slice_loop_filter_across_slices_enabled_flag);
-        if (rc != 0)
-            return rc;
-    } else {
-        out_sl->slice_loop_filter_across_slices_enabled_flag =
-            pps->pps_loop_filter_across_slices_enabled_flag;
-    }
-
-    if (pps->tiles_enabled_flag || pps->entropy_coding_sync_enabled_flag) {
-        uint32_t num_ep = 0u;
-        uint32_t max_ep = (sps->pic_height_in_ctbs > 0u) ? (sps->pic_height_in_ctbs - 1u) : 0u;
-
-        rc = br_read_ue(&br, &num_ep);
-        if (rc != 0 || num_ep > max_ep)
-            return -EBADMSG;
-        if (num_ep > 0u) {
-            uint32_t off_len_m1 = 0u;
-            uint32_t i;
-            rc = br_read_ue(&br, &off_len_m1);
-            if (rc != 0 || off_len_m1 > 31u)
-                return -EBADMSG;
-            for (i = 0u; i < num_ep; i++) {
-                uint32_t ep_off = 0u;
-                rc = br_read_bits(&br, off_len_m1 + 1u, &ep_off);
-                if (rc != 0)
-                    return rc;
-            }
-        }
-    }
-
-    if (pps->slice_segment_header_extension_present_flag) {
-        uint32_t ext_len = 0u;
-        rc = br_read_ue(&br, &ext_len);
-        if (rc != 0 || ext_len > HEVC_MAX_SLICE_HDR_EXT_BYTES)
-            return -EBADMSG;
-        rc = br_skip_bits(&br, (size_t)ext_len * 8u);
         if (rc != 0)
             return rc;
     }
-
-    rc = br_read_byte_alignment(&br);
-    if (rc != 0)
-        return rc;
-
-    /* At least 1 byte of CABAC slice payload must follow the aligned header. */
-    if (!rbsp_truncated && (br.bit_pos >> 3) >= rbsp_len)
-        return -EBADMSG;
 
     return 0;
 }
@@ -4607,8 +4646,10 @@ XRING_VPU_API int xring_vpu_hevc_decode_frame(const uint8_t *annexb,
     unpack_pp0_semiplanar((const uint8_t *)buf_pp0.cpu_va, &res.layout,
                           reg_img->out_width, reg_img->out_height, pixels);
 
-    (void)dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
-                             XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+    rc = dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
+                            XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+    if (rc != 0)
+        goto out;
 
     if (res.out_fmt == XRING_VPU_HEVC_OUT_P010) {
         (void)xring_vpu_p010_count_low6_nonzero(pixels, reg_img->out_width, reg_img->out_height,

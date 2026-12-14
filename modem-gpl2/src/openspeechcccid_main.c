@@ -99,8 +99,17 @@ static void broadcast_dl_frame(sph_client_t clients[MAX_IPC_CLIENTS],
     }
 }
 
+typedef struct {
+    bool     pending;
+    uint16_t txid;
+    uint16_t msg_id;
+    uint8_t  sim_ps_id;
+    bool     target_synced;
+} m6_sync_tx_t;
+
 static void send_mipc6_at_sync(modem_endpoint_t *m6, uint16_t *txid_seq,
-                               const char *at_cmd, sph_daemon_stats_t *st)
+                               const char *at_cmd, bool target_synced,
+                               m6_sync_tx_t *pending_tx, sph_daemon_stats_t *st)
 {
     uint8_t buf[128];
     mipc_builder_t b;
@@ -118,6 +127,13 @@ static void send_mipc6_at_sync(modem_endpoint_t *m6, uint16_t *txid_seq,
         mipc_builder_finish(&b, &tlen) == 0) {
         if (modem_ep_send_msg(m6, buf, tlen) >= 0) {
             st->mipc6_tx_frames++;
+            if (pending_tx) {
+                pending_tx->pending = true;
+                pending_tx->txid = tid;
+                pending_tx->msg_id = MIPC_SYS_AT_REQ;
+                pending_tx->sim_ps_id = 0u;
+                pending_tx->target_synced = target_synced;
+            }
         }
     }
 }
@@ -326,6 +342,8 @@ int main(int argc, char **argv)
     sph_daemon_stats_t st;
     memset(&st, 0, sizeof(st));
     uint16_t m6_txid = 1u;
+    m6_sync_tx_t m6_pending;
+    memset(&m6_pending, 0, sizeof(m6_pending));
 
     write_status_file(stats_file, &sess, &st, &aud_ep, &sap_ep, &m6_ep);
 
@@ -597,6 +615,7 @@ int main(int argc, char **argv)
                 if (r == -EAGAIN) {
                     if ((pfds[m6_idx].revents & (POLLHUP | POLLERR)) != 0) {
                         modem_ep_close(&m6_ep);
+                        m6_pending.pending = false;
                         sph_session_on_mipc6_down(&sess);
                         if (reconnect_ms > 0) {
                             next_reconn_ms = modem_now_monotonic_ms() + (uint64_t)reconnect_ms;
@@ -610,6 +629,7 @@ int main(int argc, char **argv)
                 }
                 if (r <= 0) {
                     modem_ep_close(&m6_ep);
+                    m6_pending.pending = false;
                     sph_session_on_mipc6_down(&sess);
                     if (reconnect_ms > 0) {
                         next_reconn_ms = modem_now_monotonic_ms() + (uint64_t)reconnect_ms;
@@ -618,9 +638,36 @@ int main(int argc, char **argv)
                 }
                 st.mipc6_rx_frames++;
                 if (mipc_decode_frame(m6_buf, (size_t)r, m6_dec) == 0) {
-                    pthread_mutex_lock(&sess.lock);
-                    sess.mipc6_synced = true;
-                    pthread_mutex_unlock(&sess.lock);
+                    uint32_t rcode = 0u;
+                    const mipc_tlv_view_t *at_tv = mipc_find_tlv(m6_dec, MIPC_T_AT_STR);
+                    bool at_ok = (at_tv != NULL &&
+                                  !at_tv->is_array &&
+                                  at_tv->wire_len > 0u &&
+                                  at_tv->body_len >= 2u &&
+                                  at_tv->val[at_tv->body_len - 1u] == 0u &&
+                                  mipc_at_response_is_ok((const char *)at_tv->val,
+                                                         (size_t)at_tv->body_len - 1u));
+                    if (m6_pending.pending &&
+                        mipc_validate_response(m6_dec, m6_pending.txid, m6_pending.msg_id,
+                                               m6_pending.sim_ps_id, true, &rcode) == 0 &&
+                        at_ok) {
+                        bool next_sync = m6_pending.target_synced;
+                        m6_pending.pending = false;
+                        pthread_mutex_lock(&sess.lock);
+                        sess.mipc6_synced = next_sync;
+                        pthread_mutex_unlock(&sess.lock);
+                    } else if (m6_pending.pending &&
+                               mipc_validate_response(m6_dec, m6_pending.txid, m6_pending.msg_id,
+                                                      m6_pending.sim_ps_id, false, NULL) == 0) {
+                        /* Matching response failed strict result or canonical AT OK check */
+                        m6_pending.pending = false;
+                        st.bad_frames++;
+                        pthread_mutex_lock(&sess.lock);
+                        sess.mipc6_synced = false;
+                        pthread_mutex_unlock(&sess.lock);
+                    } else if (!mipc_msg_is_unsolicited(m6_dec->hdr.msg_id)) {
+                        st.bad_frames++;
+                    }
                 } else {
                     st.bad_frames++;
                 }
@@ -720,7 +767,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 st.aud_tx_frames++;
-                send_mipc6_at_sync(&m6_ep, &m6_txid, "AT+ESPEECH=1", &st);
+                send_mipc6_at_sync(&m6_ep, &m6_txid, "AT+ESPEECH=1", true, &m6_pending, &st);
                 uint8_t ok = 1u;
                 (void)modem_ipc_send_frame(cfd, OPENSPEECH_IPC_MAGIC, ih.opcode,
                                            MODEM_IPC_FLAG_RESP, ih.seq, &ok, 1u);
@@ -751,7 +798,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 st.aud_tx_frames++;
-                send_mipc6_at_sync(&m6_ep, &m6_txid, "AT+ESPEECH=0", &st);
+                send_mipc6_at_sync(&m6_ep, &m6_txid, "AT+ESPEECH=0", false, &m6_pending, &st);
                 uint8_t ok = 1u;
                 (void)modem_ipc_send_frame(cfd, OPENSPEECH_IPC_MAGIC, ih.opcode,
                                            MODEM_IPC_FLAG_RESP, ih.seq, &ok, 1u);

@@ -551,7 +551,7 @@ def scenario_2_mi_90w_vdm(bin_path: Path, base: Path) -> str:
         stop_daemon(proc4)
         mk4.stop()
 
-    # Zero-key --reverse-auth MUST fail closed in --once mode
+    # Zero-key --reverse-auth MUST fail closed in --once mode and propagate non-zero rc (P1-03)
     d5 = base / "s2_rev_nokey"
     vfs5 = VirtualSysfs(d5 / "sysroot")
     vfs5.write("/sys/class/subpmic-battery/adapter_online", "1\n")
@@ -568,8 +568,10 @@ def scenario_2_mi_90w_vdm(bin_path: Path, base: Path) -> str:
         ],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    assert r5.returncode == 0
-    assert parse_stats(stats5)["last_action"] == "MI_VDM_FAILED"
+    assert r5.returncode == 1, f"Expected --once fail-closed rc=1, got {r5.returncode}"
+    st5 = parse_stats(stats5)
+    assert st5["last_action"] == "MI_VDM_FAILED", st5
+    assert int(st5["event_errors"]) >= 1 and int(st5["last_error"]) < 0, st5
     assert vfs5.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
 
     return "PASS (keyed 20B HMAC + transient SNK_Ready + restart MI_ALREADY_VERIFIED + --reverse-auth 6->8->7/fail-closed + zero-key ACK/NAK)"
@@ -708,12 +710,19 @@ def scenario_6_idle_zero_wakeup_zero_io(bin_path: Path, base: Path) -> str:
     stats = d / "stats.txt"
     lock_file = d / "obs.lock"
 
-    # CLI boundary check: --vdm-poll-ms 0 must be rejected with exit code 2
-    bad_cli = subprocess.run(
-        [str(bin_path), "--vdm-poll-ms", "0", "--once"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    assert bad_cli.returncode == 2, f"Expected rc=2 for --vdm-poll-ms 0, got {bad_cli.returncode}"
+    # CLI boundary check: --vdm-poll-ms 0 and sub-800mA / >15600mA --ocp-deduct-ma must be rejected with rc=2
+    for bad_args in (
+        ["--vdm-poll-ms", "0", "--once"],
+        ["--ocp-deduct-ma", "0", "--once"],
+        ["--ocp-deduct-ma", "799", "--once"],
+        ["--ocp-deduct-ma", "15601", "--once"],
+    ):
+        bad_cli = subprocess.run(
+            [str(bin_path), "--sysroot", str(vfs.root.resolve()), *bad_args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert bad_cli.returncode == 2, f"Expected rc=2 for {bad_args}, got {bad_cli.returncode}"
+        assert vfs.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
 
     proc = start_daemon(bin_path, vfs.root, sock, stats, extra_args=["--lock-file", str(lock_file.resolve())])
     try:
@@ -883,7 +892,7 @@ def scenario_7_usb_type_fallback_and_soc_guard(bin_path: Path, base: Path) -> st
     finally:
         stop_daemon(proc_l)
 
-    # 7c: Malicious oversize usb/type -> Fail-Closed Unknown (no unlock)
+    # 7c: Malicious oversize usb/type -> Fail-Closed Unknown (no unlock) AND --once exits non-zero (B3)
     vfs.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
     vfs.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
     vfs.write("/sys/class/power_supply/usb/type", "USB_PD" + ("X" * 120) + "\n")
@@ -893,13 +902,15 @@ def scenario_7_usb_type_fallback_and_soc_guard(bin_path: Path, base: Path) -> st
          "--max-soc", "70", "--stats-file", str(st_big.resolve())],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
     )
-    assert p_big.returncode == 0, p_big.stderr
+    assert p_big.returncode == 1, f"Expected rc=1 on oversize usb/type, got {p_big.returncode}: {p_big.stderr}"
     s_big = parse_stats(st_big)
     assert s_big["usb_type"] == "Unknown", s_big
+    assert int(s_big["last_error"]) < 0, s_big
     assert vfs.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
 
-    # 7d: Permission denied on usb/real_type must NOT fall back to usb/type
+    # 7d: Permission denied on usb/real_type must NOT fall back to usb/type AND --once exits non-zero (B3)
     if os.geteuid() != 0:
+        print(f"[L3_PERM] 01 usb_real_type_0000_no_fallback EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
         vfs.write("/sys/class/power_supply/usb/type", "USB_PD_PPS\n")
         vfs.write("/sys/class/power_supply/usb/real_type", "USB_PD_PPS\n")
         rt_p = vfs.path("/sys/class/power_supply/usb/real_type")
@@ -911,15 +922,774 @@ def scenario_7_usb_type_fallback_and_soc_guard(bin_path: Path, base: Path) -> st
                  "--max-soc", "70", "--stats-file", str(st_perm.resolve())],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
             )
-            assert p_perm.returncode == 0, p_perm.stderr
+            assert p_perm.returncode == 1, f"Expected rc=1 on EACCES usb/real_type, got {p_perm.returncode}: {p_perm.stderr}"
             s_perm = parse_stats(st_perm)
             assert s_perm["usb_type"] == "Unknown", s_perm
+            assert int(s_perm["last_error"]) < 0, s_perm
             assert vfs.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
         finally:
             os.chmod(rt_p, 0o644)
             rt_p.unlink()
+    else:
+        raise AssertionError("Non-root euid required for L3 chmod permission fault verification")
+
+    # 7e (B3): Normal non-PD (USB_DCP) and normal offline MUST still exit 0 under --once
+    vfs.write("/sys/class/power_supply/usb/type", "USB_DCP\n")
+    p_dcp = subprocess.run(
+        [str(bin_path), "--once", "--sysroot", str(vfs.root.resolve()), "--max-soc", "70"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
+    )
+    assert p_dcp.returncode == 0, p_dcp.stderr
+    vfs.write("/sys/class/subpmic-battery/adapter_online", "0\n")
+    vfs.write("/sys/class/power_supply/usb/online", "0\n")
+    p_off = subprocess.run(
+        [str(bin_path), "--once", "--sysroot", str(vfs.root.resolve()), "--max-soc", "70"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
+    )
+    assert p_off.returncode == 0, p_off.stderr
 
     return "PASS (usb/real_type ENOENT -> usb/type USB_PD_PPS+OCP, oversize/EACCES Fail-Closed, --max-soc 70 block/allow)"
+
+
+def scenario_8_codex_wave1b1_closure_regressions(bin_path: Path, base: Path) -> str:
+    """Verify baseline.1 Codex closure E2E cases against compiled daemon binary."""
+    if os.geteuid() == 0:
+        raise AssertionError("Non-root euid required for Scenario 8 chmod permission fault tests")
+
+    # 8a: Header-only and truncated caps_info on verified=1 restart MUST keep conservative 11200000uA
+    #     with session_handled=0 and retry_needed=1, then converge once valid caps_info appears.
+    for tag, bad_caps in (
+        ("header_only", "remote_src_cap(type, vmin, vmax, ioper):\n"),
+        ("truncated", "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000\n"),
+    ):
+        d_c = base / f"s8_caps_{tag}"
+        vfs = VirtualSysfs(d_c / "sysroot")
+        vfs.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+        vfs.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+        vfs.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "1\n")
+        vfs.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+        vfs.write("/sys/class/tcpc/type_c_port0/caps_info", bad_caps)
+        sock = d_c / "uev.sock"
+        stats = d_c / "stats.txt"
+        proc = start_daemon(bin_path, vfs.root, sock, stats)
+        try:
+            st0 = wait_for_stats(stats, lambda s: s.get("ocp_guard_active") == "1")
+            assert st0["session_handled"] == "0", st0
+            assert st0["retry_needed"] == "1", st0
+            assert st0["last_action"] == "PPS_DIV4_OCP_GUARD", st0
+            assert vfs.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+            # Populate complete 65W caps_info -> daemon converges cleanly
+            vfs.write(
+                "/sys/class/tcpc/type_c_port0/caps_info",
+                "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+            )
+            send_uevent(sock, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st1 = wait_for_stats(stats, lambda s: s.get("session_handled") == "1")
+            assert st1["retry_needed"] == "0", st1
+        finally:
+            stop_daemon(proc)
+
+    # 8b: Active guard 12200000 raised externally to 15600000 + unwritable 0444 thermal node on unplug
+    #     MUST NOT clear guard state; plus runtime primary adapter_online disappearance -> UNKNOWN hold.
+    d_r = base / "s8_raised_restore"
+    vfs_r = VirtualSysfs(d_r / "sysroot")
+    vfs_r.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_r.write("/sys/class/power_supply/usb/online", "0\n")
+    vfs_r.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_r.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n3 3300 21000 3250\n",
+    )
+    sock_r = d_r / "uev.sock"
+    stats_r = d_r / "stats.txt"
+    proc_r = start_daemon(bin_path, vfs_r.root, sock_r, stats_r)
+    therm_p = vfs_r.path("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr")
+    sub_on_p = vfs_r.path("/sys/class/subpmic-battery/adapter_online")
+    try:
+        st_init = wait_for_stats(stats_r, lambda s: s.get("ocp_guard_applied_ua") == "12200000")
+        assert st_init["ocp_guard_active"] == "1", st_init
+
+        # Runtime disappearance of previously present adapter_online while usb/online == 0 -> hold guard
+        sub_on_p.unlink()
+        send_uevent(sock_r, ["ACTION=change", "SUBSYSTEM=power_supply", "POWER_SUPPLY_NAME=usb"])
+        st_vanish = wait_for_stats(stats_r, lambda s: int(s.get("ocp_guard_held_on_err", "0")) >= 1)
+        assert st_vanish["ocp_guard_active"] == "1", st_vanish
+        assert st_vanish["disconnect_count"] == "0", st_vanish
+        assert st_vanish["retry_needed"] == "1", st_vanish
+        assert vfs_r.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "12200000"
+
+        # Restore adapter_online=0 (physical unplug) while external raised wired_chg_curr=15600000 + 0444
+        print(f"[L3_PERM] 02 s8_raised_15600000_unplug_0444_hold_guard EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+        vfs_r.write("/sys/class/subpmic-battery/adapter_online", "0\n")
+        vfs_r.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+        vfs_r.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "15600000\n")
+        os.chmod(therm_p, 0o444)
+        try:
+            send_uevent(sock_r, ["ACTION=change", "SUBSYSTEM=power_supply", "POWER_SUPPLY_NAME=usb"])
+            st_fail = wait_for_stats(stats_r, lambda s: int(s.get("ocp_release_fail", "0")) >= 1)
+            assert st_fail["ocp_guard_active"] == "1", st_fail
+            assert st_fail["disconnect_count"] == "0", st_fail
+            assert st_fail["retry_needed"] == "1", st_fail
+            assert vfs_r.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "15600000"
+        finally:
+            os.chmod(therm_p, 0o644)
+
+        # Once writable again, unplug cleanly writes 0 + readback confirms 0 -> clears guard
+        send_uevent(sock_r, ["ACTION=change", "SUBSYSTEM=power_supply", "POWER_SUPPLY_NAME=usb"])
+        st_done = wait_for_stats(stats_r, lambda s: s.get("disconnect_count") == "1")
+        assert st_done["ocp_guard_active"] == "0", st_done
+        assert st_done["retry_needed"] == "0", st_done
+        assert vfs_r.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "0"
+    finally:
+        if therm_p.exists():
+            os.chmod(therm_p, 0o644)
+        stop_daemon(proc_r)
+
+    # 8c (baseline.2 B1-i): Fresh plug-in verified=0 + PD_PPS + header-only caps_info MUST NOT
+    #     write verified=1 / verify_process=1 or finish session; applies conservative 11200000uA
+    #     guard with session_handled=0 and retry_needed=1 until valid caps_info is written.
+    d_v0 = base / "s8_v0_empty_caps"
+    vfs_v0 = VirtualSysfs(d_v0 / "sysroot")
+    vfs_v0.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_v0.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_v0.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_v0.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_v0.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_v0.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n",
+    )
+    tracker_v0 = InotifyWriteTracker([
+        vfs_v0.path("/sys/class/xm_power/typec/strategy_pd_auth"),
+    ])
+    sock_v0 = d_v0 / "uev.sock"
+    stats_v0 = d_v0 / "stats.txt"
+    proc_v0 = start_daemon(bin_path, vfs_v0.root, sock_v0, stats_v0)
+    try:
+        st0 = wait_for_stats(stats_v0, lambda s: s.get("ocp_guard_active") == "1")
+        assert st0["session_handled"] == "0", st0
+        assert st0["retry_needed"] == "1", st0
+        assert st0["last_action"] == "PPS_DIV4_OCP_GUARD", st0
+        assert vfs_v0.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        assert vfs_v0.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_v0.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+
+        # Two explicit uevent retries while caps_info remains header-only MUST stay pending
+        for _ in range(2):
+            cur_flushes = int(parse_stats(stats_v0).get("debounce_flushes", "0"))
+            send_uevent(sock_v0, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_r = wait_for_stats(stats_v0, lambda s, f=cur_flushes: int(s.get("debounce_flushes", "0")) > f)
+            assert st_r["session_handled"] == "0", st_r
+            assert st_r["retry_needed"] == "1", st_r
+            assert st_r["ocp_guard_active"] == "1", st_r
+            assert vfs_v0.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+            assert vfs_v0.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+
+        early_writes = tracker_v0.drain()
+        assert ("verified", "1") not in early_writes, f"Unexpected early verified=1 write: {early_writes}"
+        assert ("verify_process", "1") not in early_writes, f"Unexpected verify_process=1 write: {early_writes}"
+
+        # Populate valid 65W caps_info -> daemon completes auth cleanly
+        vfs_v0.write(
+            "/sys/class/tcpc/type_c_port0/caps_info",
+            "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+        )
+        send_uevent(sock_v0, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_ok = wait_for_stats(stats_v0, lambda s: s.get("session_handled") == "1")
+        assert st_ok["retry_needed"] == "0", st_ok
+        assert st_ok["last_action"] == "PPS_DIV4_OCP_GUARD", st_ok
+        assert vfs_v0.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "1"
+        assert vfs_v0.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+    finally:
+        stop_daemon(proc_v0)
+        tracker_v0.close()
+
+    # 8d (baseline.2 B1-ii): verified=1 + header-only caps_info + 0444 thermal demotes to verified=0;
+    #     consecutive retries while caps_info stays header-only MUST remain pending (session_handled=0,
+    #     retry_needed=1) both before and after thermal node becomes writable, converging only on valid caps.
+    d_dm = base / "s8_demoted_v0_empty_caps"
+    vfs_dm = VirtualSysfs(d_dm / "sysroot")
+    vfs_dm.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_dm.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_dm.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "1\n")
+    vfs_dm.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_dm.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_dm.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n",
+    )
+    dm_therm_p = vfs_dm.path("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr")
+    print(f"[L3_PERM] 03 s8_demoted_v0_empty_caps_0444_retry EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+    os.chmod(dm_therm_p, 0o444)
+    sock_dm = d_dm / "uev.sock"
+    stats_dm = d_dm / "stats.txt"
+    proc_dm = start_daemon(bin_path, vfs_dm.root, sock_dm, stats_dm)
+    try:
+        st_d0 = wait_for_stats(stats_dm, lambda s: s.get("last_action") == "PPS_DIV2_UNBLOCK" and s.get("retry_needed") == "1")
+        assert st_d0["session_handled"] == "0", st_d0
+        assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+
+        # Consecutive retries at verified=0 with thermal still 0444 and header-only caps_info
+        for _ in range(2):
+            cur_flushes = int(parse_stats(stats_dm).get("debounce_flushes", "0"))
+            send_uevent(sock_dm, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_dr = wait_for_stats(stats_dm, lambda s, f=cur_flushes: int(s.get("debounce_flushes", "0")) > f)
+            assert st_dr["session_handled"] == "0", st_dr
+            assert st_dr["retry_needed"] == "1", st_dr
+            assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+            assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+
+        # Thermal node restored to 0644 while caps_info still header-only -> applies 11200000uA, stays pending
+        os.chmod(dm_therm_p, 0o644)
+        send_uevent(sock_dm, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_dg = wait_for_stats(stats_dm, lambda s: s.get("ocp_guard_active") == "1")
+        assert st_dg["session_handled"] == "0", st_dg
+        assert st_dg["retry_needed"] == "1", st_dg
+        assert vfs_dm.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+
+        # Valid 65W caps_info arrives -> converges cleanly
+        vfs_dm.write(
+            "/sys/class/tcpc/type_c_port0/caps_info",
+            "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+        )
+        send_uevent(sock_dm, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_dok = wait_for_stats(stats_dm, lambda s: s.get("session_handled") == "1")
+        assert st_dok["retry_needed"] == "0", st_dok
+        assert vfs_dm.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "1"
+        assert vfs_dm.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+    finally:
+        if dm_therm_p.exists():
+            os.chmod(dm_therm_p, 0o644)
+        stop_daemon(proc_dm)
+
+    # 8e (baseline.3 B1-R1): High SOC (--max-soc 70, SOC=71) + verified=0 + PD_PPS + header-only
+    #     caps_info MUST NOT early-return 0; applies 11200000uA conservative guard, keeps
+    #     session_handled=0 and retry_needed=1 with zero verified=1/verify_process=1 writes;
+    #     when valid caps_info arrives while SOC stays 71, retains guard on 0444 release failure
+    #     and cleanly releases to 0 with SOC_GUARD_BLOCK once writable.
+    d_hs = base / "s8_b1r1_high_soc_empty_caps"
+    vfs_hs = VirtualSysfs(d_hs / "sysroot")
+    vfs_hs.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_hs.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_hs.write("/sys/class/power_supply/battery/capacity", "71\n")
+    vfs_hs.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_hs.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_hs.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_hs.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n",
+    )
+    hs_therm_p = vfs_hs.path("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr")
+    tracker_hs = InotifyWriteTracker([
+        vfs_hs.path("/sys/class/xm_power/typec/strategy_pd_auth"),
+    ])
+    sock_hs = d_hs / "uev.sock"
+    stats_hs = d_hs / "stats.txt"
+    proc_hs = start_daemon(
+        bin_path, vfs_hs.root, sock_hs, stats_hs, extra_args=["--max-soc", "70"]
+    )
+    try:
+        st_h0 = wait_for_stats(stats_hs, lambda s: s.get("ocp_guard_active") == "1")
+        assert st_h0["session_handled"] == "0", st_h0
+        assert st_h0["retry_needed"] == "1", st_h0
+        assert st_h0["last_action"] == "PPS_DIV4_OCP_GUARD", st_h0
+        assert vfs_hs.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        assert vfs_hs.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_hs.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+
+        for _ in range(2):
+            cur_flushes = int(parse_stats(stats_hs).get("debounce_flushes", "0"))
+            send_uevent(sock_hs, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_hr = wait_for_stats(
+                stats_hs, lambda s, f=cur_flushes: int(s.get("debounce_flushes", "0")) > f
+            )
+            assert st_hr["session_handled"] == "0", st_hr
+            assert st_hr["retry_needed"] == "1", st_hr
+            assert st_hr["ocp_guard_active"] == "1", st_hr
+
+        hs_writes_early = tracker_hs.drain()
+        assert ("verified", "1") not in hs_writes_early, f"Unexpected verified=1: {hs_writes_early}"
+        assert ("verify_process", "1") not in hs_writes_early, f"Unexpected verify_process=1: {hs_writes_early}"
+
+        # Make thermal 0444 BEFORE injecting valid 65W caps while SOC remains 71 -> release fails & retries
+        print(f"[L3_PERM] 04 s8_b1r1_high_soc_release_0444_retry EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+        os.chmod(hs_therm_p, 0o444)
+        try:
+            vfs_hs.write(
+                "/sys/class/tcpc/type_c_port0/caps_info",
+                "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+            )
+            send_uevent(sock_hs, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_hf = wait_for_stats(stats_hs, lambda s: int(s.get("ocp_release_fail", "0")) >= 1)
+            assert st_hf["ocp_guard_active"] == "1", st_hf
+            assert st_hf["retry_needed"] == "1", st_hf
+            assert st_hf["session_handled"] == "0", st_hf
+            assert vfs_hs.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+
+            # Also verify 0000 (unreadable thermal) keeps guard & retry_needed=1 without clearing
+            prev_rel_fails = int(st_hf["ocp_release_fail"])
+            os.chmod(hs_therm_p, 0o000)
+            send_uevent(sock_hs, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_hf2 = wait_for_stats(
+                stats_hs, lambda s, pf=prev_rel_fails: int(s.get("ocp_release_fail", "0")) > pf
+            )
+            assert st_hf2["ocp_guard_active"] == "1", st_hf2
+            assert st_hf2["retry_needed"] == "1", st_hf2
+            assert st_hf2["session_handled"] == "0", st_hf2
+        finally:
+            os.chmod(hs_therm_p, 0o644)
+
+        # Thermal writable -> releases temporary 11200000 -> 0, clears retry_needed, stays SOC_GUARD_BLOCK
+        send_uevent(sock_hs, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_hd = wait_for_stats(
+            stats_hs,
+            lambda s: s.get("last_action") == "SOC_GUARD_BLOCK" and s.get("ocp_guard_active") == "0",
+        )
+        assert st_hd["session_handled"] == "0", st_hd
+        assert st_hd["retry_needed"] == "0", st_hd
+        assert vfs_hs.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "0"
+        assert vfs_hs.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_hs.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+        hs_writes_all = tracker_hs.drain()
+        assert ("verified", "1") not in hs_writes_all, f"Unexpected verified=1: {hs_writes_all}"
+        assert ("verify_process", "1") not in hs_writes_all, f"Unexpected verify_process=1: {hs_writes_all}"
+    finally:
+        if hs_therm_p.exists():
+            os.chmod(hs_therm_p, 0o644)
+        stop_daemon(proc_hs)
+        tracker_hs.close()
+
+    # 8f (baseline.3 B1-R2-i): Completed 65W DIV_4 session -> 15600000+0444 re-enforce failure ->
+    #     caps_info degrades to header-only + thermal recovers 0644 -> MUST withdraw session_handled=0,
+    #     keep retry_needed=1, clamp to 11200000uA, and converge only after valid 65W caps return.
+    d_d4 = base / "s8_b1r2_div4_65w_degrade"
+    vfs_d4 = VirtualSysfs(d_d4 / "sysroot")
+    vfs_d4.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_d4.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_d4.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_d4.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_d4.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_d4.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+    )
+    d4_therm_p = vfs_d4.path("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr")
+    sock_d4 = d_d4 / "uev.sock"
+    stats_d4 = d_d4 / "stats.txt"
+    proc_d4 = start_daemon(bin_path, vfs_d4.root, sock_d4, stats_d4)
+    try:
+        st_40 = wait_for_stats(
+            stats_d4,
+            lambda s: s.get("session_handled") == "1" and s.get("ocp_guard_applied_ua") == "12200000",
+        )
+        assert st_40["retry_needed"] == "0", st_40
+        assert vfs_d4.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "1"
+
+        # Step 1: Spike thermal to 15600000 + 0444 -> re-enforce fails, retry_needed=1
+        print(f"[L3_PERM] 05 s8_b1r2_div4_65w_degrade_0444_retry EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+        vfs_d4.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "15600000\n")
+        os.chmod(d4_therm_p, 0o444)
+        try:
+            send_uevent(sock_d4, ["ACTION=change", "SUBSYSTEM=power_supply", "POWER_SUPPLY_NAME=usb"])
+            st_4e = wait_for_stats(stats_d4, lambda s: s.get("retry_needed") == "1")
+            assert st_4e["session_handled"] == "1", st_4e
+            # Step 2: Degrade caps_info to header-only BEFORE restoring thermal to 0644
+            vfs_d4.write(
+                "/sys/class/tcpc/type_c_port0/caps_info",
+                "remote_src_cap(type, vmin, vmax, ioper):\n",
+            )
+        finally:
+            os.chmod(d4_therm_p, 0o644)
+
+        send_uevent(sock_d4, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_4d = wait_for_stats(
+            stats_d4,
+            lambda s: s.get("session_handled") == "0" and s.get("ocp_guard_applied_ua") == "11200000",
+        )
+        assert st_4d["retry_needed"] == "1", st_4d
+        assert st_4d["ocp_guard_active"] == "1", st_4d
+        assert vfs_d4.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+
+        # Extra uevent while caps still header-only MUST keep session_handled=0 and retry_needed=1
+        cur_flushes = int(parse_stats(stats_d4).get("debounce_flushes", "0"))
+        send_uevent(sock_d4, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_4r = wait_for_stats(
+            stats_d4, lambda s, f=cur_flushes: int(s.get("debounce_flushes", "0")) > f
+        )
+        assert st_4r["session_handled"] == "0", st_4r
+        assert st_4r["retry_needed"] == "1", st_4r
+        assert vfs_d4.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+
+        # Step 3: Restore valid 65W caps_info -> converges cleanly
+        vfs_d4.write(
+            "/sys/class/tcpc/type_c_port0/caps_info",
+            "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+        )
+        send_uevent(sock_d4, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_4ok = wait_for_stats(stats_d4, lambda s: s.get("session_handled") == "1")
+        assert st_4ok["retry_needed"] == "0", st_4ok
+        assert vfs_d4.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "1"
+        assert vfs_d4.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+    finally:
+        if d4_therm_p.exists():
+            os.chmod(d4_therm_p, 0o644)
+        stop_daemon(proc_d4)
+
+    # 8g (baseline.3 B1-R2-ii): Completed 11V/5A DIV_2 PPS session -> caps_info degrades to header-only
+    #     with thermal 0444 then 0644 -> MUST withdraw session_handled=0, keep retry_needed=1, apply
+    #     conservative 11200000uA once writable, zero verified=1/verify_process=1 writes, and release
+    #     cleanly back to 0 + PPS_DIV2_UNBLOCK once valid DIV_2 caps return.
+    d_d2 = base / "s8_b1r2_div2_degrade"
+    vfs_d2 = VirtualSysfs(d_d2 / "sysroot")
+    vfs_d2.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_d2.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_d2.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_d2.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_d2.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_d2.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 11000 5000\n",
+    )
+    d2_therm_p = vfs_d2.path("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr")
+    tracker_d2 = InotifyWriteTracker([
+        vfs_d2.path("/sys/class/xm_power/typec/strategy_pd_auth"),
+    ])
+    sock_d2 = d_d2 / "uev.sock"
+    stats_d2 = d_d2 / "stats.txt"
+    proc_d2 = start_daemon(bin_path, vfs_d2.root, sock_d2, stats_d2)
+    try:
+        st_20 = wait_for_stats(
+            stats_d2,
+            lambda s: s.get("session_handled") == "1" and s.get("last_action") == "PPS_DIV2_UNBLOCK",
+        )
+        assert st_20["retry_needed"] == "0", st_20
+        assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_d2.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "0"
+        tracker_d2.drain()
+        tracker_d2.writes.clear()
+
+        # Make thermal 0444 BEFORE degrading caps_info to header-only
+        print(f"[L3_PERM] 06 s8_b1r2_div2_degrade_0444_retry EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+        os.chmod(d2_therm_p, 0o444)
+        try:
+            vfs_d2.write(
+                "/sys/class/tcpc/type_c_port0/caps_info",
+                "remote_src_cap(type, vmin, vmax, ioper):\n",
+            )
+            send_uevent(sock_d2, ["ACTION=change", "SUBSYSTEM=tcpc"])
+            st_2e = wait_for_stats(
+                stats_d2,
+                lambda s: s.get("session_handled") == "0" and s.get("retry_needed") == "1",
+            )
+            assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+            assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+            assert st_2e["ocp_guard_active"] == "0", st_2e
+        finally:
+            os.chmod(d2_therm_p, 0o644)
+
+        # Thermal recovers 0644 while caps still header-only -> applies 11200000uA, stays pending
+        send_uevent(sock_d2, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_2g = wait_for_stats(stats_d2, lambda s: s.get("ocp_guard_active") == "1")
+        assert st_2g["session_handled"] == "0", st_2g
+        assert st_2g["retry_needed"] == "1", st_2g
+        assert vfs_d2.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        d2_writes = tracker_d2.drain()
+        assert ("verified", "1") not in d2_writes, f"Unexpected verified=1: {d2_writes}"
+        assert ("verify_process", "1") not in d2_writes, f"Unexpected verify_process=1: {d2_writes}"
+
+        # Restore valid 11V/5A DIV_2 caps -> releases temporary 11200000uA -> 0 and converges
+        vfs_d2.write(
+            "/sys/class/tcpc/type_c_port0/caps_info",
+            "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 11000 5000\n",
+        )
+        send_uevent(sock_d2, ["ACTION=change", "SUBSYSTEM=tcpc"])
+        st_2ok = wait_for_stats(stats_d2, lambda s: s.get("session_handled") == "1")
+        assert st_2ok["retry_needed"] == "0", st_2ok
+        assert st_2ok["ocp_guard_active"] == "0", st_2ok
+        assert st_2ok["last_action"] == "PPS_DIV2_UNBLOCK", st_2ok
+        assert vfs_d2.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "0"
+        assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+        assert vfs_d2.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+    finally:
+        if d2_therm_p.exists():
+            os.chmod(d2_therm_p, 0o644)
+        stop_daemon(proc_d2)
+        tracker_d2.close()
+
+    return "PASS (header-only/truncated caps_info v1+v0+demoted+high-soc+handled-div4/div2 guard + runtime adapter_online vanish + raised 15600000 0444 restore hold)"
+
+
+def scenario_9_wave3b_p1_safety_lifecycle(bin_path: Path, base: Path) -> str:
+    """Verify baseline P1-01..05 E2E contracts: --once rc, daemon retry, shutdown handoff, upper bounds & SIGTERM interrupt."""
+    if os.geteuid() == 0:
+        raise AssertionError("Non-root euid required for Scenario 9 permission fault tests")
+
+    # 9a (P1-05): CLI rejects out-of-bounds wait/poll parameters with exit code 2
+    d_cli = base / "s9_cli_bounds"
+    vfs_cli = VirtualSysfs(d_cli / "sysroot")
+    for bad_args in (
+        ["--debounce-ms", "5001", "--once"],
+        ["--fg-wait-ms", "5001", "--once"],
+        ["--vdm-poll-ms", "1001", "--once"],
+        ["--dr-swap-poll-ms", "1001", "--once"],
+    ):
+        r_bad = subprocess.run(
+            [str(bin_path), "--sysroot", str(vfs_cli.root.resolve()), *bad_args],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0,
+        )
+        assert r_bad.returncode == 2, f"Expected rc=2 for {bad_args}, got {r_bad.returncode}"
+
+    # 9b (P1-03): Daemon records startup/event failure reason & auto-recovers via bounded retry without extra uevent
+    d_ret = base / "s9_retry"
+    vfs_ret = VirtualSysfs(d_ret / "sysroot")
+    vfs_ret.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_ret.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_ret.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_ret.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_ret.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 5000\n",
+    )
+    vp_ret_p = vfs_ret.path("/sys/class/xm_power/typec/strategy_pd_auth/verify_process")
+    print(f"[L3_PERM] 08 s9_p1_03_vp_0444_once_and_daemon_retry EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+    os.chmod(vp_ret_p, 0o444)
+    try:
+        # --once MUST exit 1 when verify_process=0 write fails
+        st_once = d_ret / "stats_once.txt"
+        p_o = subprocess.run(
+            [str(bin_path), "--once", "--sysroot", str(vfs_ret.root.resolve()),
+             "--stats-file", str(st_once.resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0,
+        )
+        assert p_o.returncode == 1, f"Expected rc=1 on verify_process 0444, got {p_o.returncode}"
+        so = parse_stats(st_once)
+        assert int(so["event_errors"]) >= 1 and int(so["last_error"]) < 0, so
+        assert vfs_ret.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "0"
+
+        # Daemon mode records failure and recovers automatically on bounded retry once 0644 restored
+        sock_ret = d_ret / "uev.sock"
+        stats_ret = d_ret / "stats_daemon.txt"
+        proc_ret = start_daemon(bin_path, vfs_ret.root, sock_ret, stats_ret)
+        try:
+            st_e = wait_for_stats(stats_ret, lambda s: int(s.get("event_errors", "0")) >= 1)
+            assert int(st_e["last_error"]) < 0 and st_e["retry_needed"] == "1", st_e
+            os.chmod(vp_ret_p, 0o644)
+            # NO uevent injected: bounded retry timer MUST recover automatically!
+            st_ok = wait_for_stats(
+                stats_ret,
+                lambda s: s.get("session_handled") == "1" and int(s.get("retry_runs", "0")) >= 1,
+                timeout=3.0,
+            )
+            assert st_ok["last_error"] == "0", st_ok
+            assert vfs_ret.read("/sys/class/xm_power/typec/strategy_pd_auth/verified") == "1"
+        finally:
+            stop_daemon(proc_ret)
+    finally:
+        if vp_ret_p.exists():
+            os.chmod(vp_ret_p, 0o644)
+
+    # 9c (P1-04): Shutdown handoff under load re-clamps spiked thermal cap BEFORE releasing lock (never clears to 0)
+    d_ho = base / "s9_handoff"
+    vfs_ho = VirtualSysfs(d_ho / "sysroot")
+    vfs_ho.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_ho.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_ho.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n0 5000 5000 3000\n3 3300 21000 3250\n",
+    )
+    sock_ho = d_ho / "uev.sock"
+    stats_ho = d_ho / "stats.txt"
+    lock_ho = d_ho / "obs.lock"
+    proc_ho = start_daemon(
+        bin_path, vfs_ho.root, sock_ho, stats_ho,
+        extra_args=["--lock-file", str(lock_ho.resolve())],
+    )
+    try:
+        wait_for_stats(stats_ho, lambda s: s.get("ocp_guard_applied_ua") == "12200000")
+        # Simulate external spike to 15600000 right before SIGTERM (without sending uevent)
+        vfs_ho.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "15600000\n")
+    finally:
+        stop_daemon(proc_ho)
+    assert vfs_ho.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "12200000"
+    st_ho = parse_stats(stats_ho)
+    assert int(st_ho["shutdown_handoff"]) >= 1 and int(st_ho["shutdown_guard_retained"]) >= 1, st_ho
+    assert st_ho["ocp_guard_active"] == "1", st_ho
+
+    # 9d (P1-05): SIGTERM during active 1500ms VDM wait interrupts immediately (< 0.6s)
+    d_int = base / "s9_sigterm_wait"
+    vfs_int = VirtualSysfs(d_int / "sysroot")
+    vfs_int.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_int.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_int.write("/sys/class/xm_power/typec/strategy_pd_auth/adapter_svid", "2717\n")
+    vfs_int.write("/sys/class/xm_power/typec/strategy_pd_auth/current_state", "SNK_Ready\n")
+    vfs_int.write("/sys/class/xm_power/typec/strategy_pd_auth/request_vdm_cmd", "9,Null\n")
+    sock_int = d_int / "uev.sock"
+    stats_int = d_int / "stats.txt"
+    proc_int = subprocess.Popen(
+        [
+            str(bin_path),
+            "--sysroot", str(vfs_int.root.resolve()),
+            "--uevent-sock", os.fspath(sock_int),
+            "--stats-file", str(stats_int.resolve()),
+            "--vdm-poll-ms", "50",
+            "--dr-swap-poll-ms", "50",
+            "--no-dr-swap",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        # Wait briefly until daemon enters VDM handshake (verify_process=1)
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl:
+            if vfs_int.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "1":
+                break
+            time.sleep(0.01)
+        t_sig = time.monotonic()
+        proc_int.send_signal(signal.SIGTERM)
+        out_i, err_i = proc_int.communicate(timeout=2.0)
+        elapsed_i = time.monotonic() - t_sig
+        assert proc_int.returncode == 0, f"Unexpected rc={proc_int.returncode}\n{out_i}\n{err_i}"
+        assert elapsed_i < 0.6, f"SIGTERM stalled during VDM wait: {elapsed_i:.3f}s"
+        assert vfs_int.read("/sys/class/xm_power/typec/strategy_pd_auth/verify_process") == "0"
+    finally:
+        if proc_int.poll() is None:
+            proc_int.kill()
+            proc_int.wait()
+
+    # 9e (B1): Online PD_PPS + SOC=71 + verified=0 + initial thermal=0 + header-only caps_info
+    #          -> applies conservative 11200000uA -> immediate --once exit AND daemon SIGTERM MUST
+    #          retain 11200000uA with ZERO wired_chg_curr=0 writes!
+    d_b1 = base / "s9_b1_missing_caps_exit"
+    vfs_b1 = VirtualSysfs(d_b1 / "sysroot")
+    vfs_b1.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_b1.write("/sys/class/power_supply/usb/online", "0\n")
+    vfs_b1.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_b1.write("/sys/class/power_supply/battery/capacity", "71\n")
+    vfs_b1.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_b1.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_b1.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_b1.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n",
+    )
+    tr_b1_once = InotifyWriteTracker([
+        vfs_b1.path("/sys/class/xm_power/charger/charger_thermal"),
+    ])
+    try:
+        st_b1_once = d_b1 / "stats_once.txt"
+        p_b1_once = subprocess.run(
+            [str(bin_path), "--once", "--sysroot", str(vfs_b1.root.resolve()),
+             "--max-soc", "70", "--stats-file", str(st_b1_once.resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
+        )
+        assert p_b1_once.returncode == 1, f"Expected rc=1 on missing caps --once, got {p_b1_once.returncode}"
+        writes_once = tr_b1_once.drain()
+        zero_writes_once = [w for w in writes_once if w == ("wired_chg_curr", "0")]
+        assert len(zero_writes_once) == 0, f"Unexpected thermal=0 write on --once exit: {writes_once}"
+        assert vfs_b1.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        s_b1_o = parse_stats(st_b1_once)
+        assert s_b1_o["ocp_guard_active"] == "1", s_b1_o
+        assert s_b1_o["shutdown_reason"] == "retained_missing_caps", s_b1_o
+        assert s_b1_o["shutdown_demote_confirmed"] == "0", s_b1_o
+    finally:
+        tr_b1_once.close()
+
+    vfs_b1.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    tr_b1_sig = InotifyWriteTracker([
+        vfs_b1.path("/sys/class/xm_power/charger/charger_thermal"),
+    ])
+    sock_b1 = d_b1 / "uev.sock"
+    stats_b1 = d_b1 / "stats_daemon.txt"
+    proc_b1 = start_daemon(bin_path, vfs_b1.root, sock_b1, stats_b1, extra_args=["--max-soc", "70"])
+    try:
+        wait_for_stats(stats_b1, lambda s: s.get("ocp_guard_active") == "1")
+        assert vfs_b1.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        tr_b1_sig.drain()
+        tr_b1_sig.writes.clear()
+        stop_daemon(proc_b1)
+        writes_sig = tr_b1_sig.drain()
+        zero_writes_sig = [w for w in writes_sig if w == ("wired_chg_curr", "0")]
+        assert len(zero_writes_sig) == 0, f"Unexpected thermal=0 write on SIGTERM exit: {writes_sig}"
+        assert vfs_b1.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        s_b1_d = parse_stats(stats_b1)
+        assert s_b1_d["ocp_guard_active"] == "1", s_b1_d
+        assert s_b1_d["shutdown_reason"] == "retained_missing_caps", s_b1_d
+        assert s_b1_d["shutdown_demote_confirmed"] == "0", s_b1_d
+    finally:
+        if proc_b1.poll() is None:
+            stop_daemon(proc_b1)
+        tr_b1_sig.close()
+
+    # 9f (B1): Unknown online state (adapter_online=0000, usb/online=0) + verified=0 + SIGTERM exit
+    #          MUST retain conservative 11200000uA with ZERO wired_chg_curr=0 writes!
+    d_unk = base / "s9_b1_unknown_online_exit"
+    vfs_unk = VirtualSysfs(d_unk / "sysroot")
+    vfs_unk.write("/sys/class/subpmic-battery/adapter_online", "1\n")
+    vfs_unk.write("/sys/class/power_supply/usb/online", "0\n")
+    vfs_unk.write("/sys/class/subpmic-battery/real_type", "PD_PPS\n")
+    vfs_unk.write("/sys/class/power_supply/battery/capacity", "71\n")
+    vfs_unk.write("/sys/class/xm_power/typec/strategy_pd_auth/verified", "0\n")
+    vfs_unk.write("/sys/class/xm_power/typec/strategy_pd_auth/verify_process", "0\n")
+    vfs_unk.write("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr", "0\n")
+    vfs_unk.write(
+        "/sys/class/tcpc/type_c_port0/caps_info",
+        "remote_src_cap(type, vmin, vmax, ioper):\n",
+    )
+    sub_unk_p = vfs_unk.path("/sys/class/subpmic-battery/adapter_online")
+    tr_unk = InotifyWriteTracker([
+        vfs_unk.path("/sys/class/xm_power/charger/charger_thermal"),
+    ])
+    sock_unk = d_unk / "uev.sock"
+    stats_unk = d_unk / "stats_daemon.txt"
+    proc_unk = start_daemon(bin_path, vfs_unk.root, sock_unk, stats_unk, extra_args=["--max-soc", "70"])
+    try:
+        wait_for_stats(stats_unk, lambda s: s.get("ocp_guard_active") == "1")
+        assert vfs_unk.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        print(f"[L3_PERM] 09 s9_b1_unknown_online_shutdown_retain EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+        os.chmod(sub_unk_p, 0o000)
+        tr_unk.drain()
+        tr_unk.writes.clear()
+        stop_daemon(proc_unk)
+        writes_unk = tr_unk.drain()
+        zero_writes_unk = [w for w in writes_unk if w == ("wired_chg_curr", "0")]
+        assert len(zero_writes_unk) == 0, f"Unexpected thermal=0 write on unknown-online exit: {writes_unk}"
+        assert vfs_unk.read("/sys/class/xm_power/charger/charger_thermal/wired_chg_curr") == "11200000"
+        s_unk = parse_stats(stats_unk)
+        assert s_unk["ocp_guard_active"] == "1", s_unk
+        assert s_unk["shutdown_reason"] == "retained_online_unknown", s_unk
+        assert s_unk["shutdown_demote_confirmed"] == "0", s_unk
+    finally:
+        if sub_unk_p.exists():
+            os.chmod(sub_unk_p, 0o644)
+        if proc_unk.poll() is None:
+            stop_daemon(proc_unk)
+        tr_unk.close()
+
+    # 9g (B3): --once with unreadable adapter_online (0000) and no active guard MUST exit non-zero
+    d_b3 = base / "s9_b3_online_0000_once"
+    vfs_b3 = VirtualSysfs(d_b3 / "sysroot")
+    vfs_b3.write("/sys/class/subpmic-battery/adapter_online", "0\n")
+    vfs_b3.write("/sys/class/power_supply/usb/online", "0\n")
+    sub_b3_p = vfs_b3.path("/sys/class/subpmic-battery/adapter_online")
+    print(f"[L3_PERM] 10 s9_b3_once_online_0000_nonzero EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
+    os.chmod(sub_b3_p, 0o000)
+    try:
+        st_b3 = d_b3 / "stats_once.txt"
+        p_b3 = subprocess.run(
+            [str(bin_path), "--once", "--sysroot", str(vfs_b3.root.resolve()),
+             "--stats-file", str(st_b3.resolve())],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5.0,
+        )
+        assert p_b3.returncode == 1, f"Expected rc=1 on online 0000 --once, got {p_b3.returncode}"
+        s_b3 = parse_stats(st_b3)
+        assert int(s_b3["last_error"]) < 0, s_b3
+    finally:
+        os.chmod(sub_b3_p, 0o644)
+
+    return "PASS (CLI bounds rc=2, --once rc=1 + daemon auto-retry, under-load/missing-caps/unknown-online handoff retain, SIGTERM <0.6s VDM interrupt)"
 
 
 def main() -> int:
@@ -931,6 +1701,10 @@ def main() -> int:
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         raise FileNotFoundError(f"Binary not found: {bin_path}")
+
+    print(f"[ENV] uid={os.getuid()} euid={os.geteuid()} non_root={1 if os.geteuid() != 0 else 0}")
+    if os.geteuid() == 0 and os.environ.get("OBS_ALLOW_ROOT_SKIP") is None:
+        raise AssertionError("Non-root euid required so L3 chmod permission fault tests are never skipped")
 
     verify_golden_rfc2104_vectors()
 
@@ -955,6 +1729,8 @@ def main() -> int:
                 ("Scenario 5 (11V/5A DIV_2 verify_process=0 anti-deadlock)", scenario_5_generic_11v_div2),
                 ("Scenario 6 (Steady-state idle poll(-1) 0 wakeup / 0 sysfs I/O)", scenario_6_idle_zero_wakeup_zero_io),
                 ("Scenario 7 (usb/real_type ENOENT -> usb/type fallback, negative guards & --max-soc 70)", scenario_7_usb_type_fallback_and_soc_guard),
+                ("Scenario 8 (baseline.1 Codex closure: header-only/truncated caps, vanish online, raised 15600000 restore)", scenario_8_codex_wave1b1_closure_regressions),
+                ("Scenario 9 (baseline P1-01..05: bounds, --once rc, daemon retry, under-load handoff, SIGTERM interrupt)", scenario_9_wave3b_p1_safety_lifecycle),
             ]
             for label, fn in scenarios:
                 res = fn(bin_path, rel_base)
@@ -992,6 +1768,7 @@ def main() -> int:
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2.0,
                 )
                 assert p_bn.returncode == 2, f"expected rc=2 for {bad_num!r}, got {p_bn.returncode}"
+            print(f"[L3_PERM] 07 s_harden_0111_ancestor_opath EXECUTED (uid={os.getuid()} euid={os.geteuid()})")
             xanc = (hd / "xanc").resolve()
             xsub = xanc / "sub"
             xsub.mkdir(parents=True, exist_ok=True)
@@ -999,6 +1776,7 @@ def main() -> int:
             xkf.write_text(f"fg_key.0 = {'11' * 32}\n", encoding="utf-8")
             os.chmod(xanc, 0o111)
             try:
+                hvfs.write("/sys/class/xm_power/fuelgauge/strategy_fg/authentic", "1\n")
                 p_xp = subprocess.run(
                     [str(bin_path), "--once", "--sysroot", str(hvfs.root.resolve()),
                      "--key-file", str(xkf),
@@ -1013,7 +1791,7 @@ def main() -> int:
         finally:
             os.chdir(orig_cwd)
 
-    print("OBS_L3_E2E_ALL_PASS scenarios=7")
+    print(f"OBS_L3_E2E_ALL_PASS scenarios=9 uid={os.getuid()} euid={os.geteuid()} perm_executed=10 perm_skipped=0")
     return 0
 
 

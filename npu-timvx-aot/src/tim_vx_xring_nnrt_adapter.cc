@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <cstring>
 #include <limits>
 #include <unistd.h>
@@ -136,15 +137,39 @@ static bool AttrToIommuProt(TensorAttribute attr, uint32_t* out_prot) {
   return true;
 }
 
-static pthread_mutex_t g_synth_fd_lock = PTHREAD_MUTEX_INITIALIZER;
-static int32_t g_next_host_fd = 10000;
-
-static int32_t AllocSyntheticHostFd() {
-  pthread_mutex_lock(&g_synth_fd_lock);
-  int32_t fd = g_next_host_fd++;
-  if (g_next_host_fd > 1000000) g_next_host_fd = 10000;
-  pthread_mutex_unlock(&g_synth_fd_lock);
-  return fd;
+static bool HandlesOverlap(const platform::XringNnrtDmaBufTensorHandle& a,
+                           const platform::XringNnrtDmaBufTensorHandle& b) {
+  bool same_backing = false;
+  if (a.BufHandle() == b.BufHandle()) {
+    same_backing = true;
+  } else if (a.MappedFd() >= 0 && a.MappedFd() == b.MappedFd()) {
+    same_backing = true;
+  } else if (a.HasBackingId() && b.HasBackingId() &&
+             a.BackingDev() == b.BackingDev() &&
+             a.BackingIno() == b.BackingIno()) {
+    same_backing = true;
+  }
+  if (same_backing) {
+    if (xring_npu_ranges_overlap_u64(a.Offset(), a.DataLength(),
+                                     b.Offset(), b.DataLength())) {
+      return true;
+    }
+  }
+  if (a.VipDa() != 0u && b.VipDa() != 0u) {
+    uint64_t a0 = static_cast<uint64_t>(a.VipDa()) + static_cast<uint64_t>(a.Offset());
+    uint64_t b0 = static_cast<uint64_t>(b.VipDa()) + static_cast<uint64_t>(b.Offset());
+    if (xring_npu_ranges_overlap_u64(a0, a.DataLength(), b0, b.DataLength())) {
+      return true;
+    }
+  }
+  if (a.McuDa() != 0u && b.McuDa() != 0u) {
+    uint64_t a0 = static_cast<uint64_t>(a.McuDa()) + static_cast<uint64_t>(a.Offset());
+    uint64_t b0 = static_cast<uint64_t>(b.McuDa()) + static_cast<uint64_t>(b.Offset());
+    if (xring_npu_ranges_overlap_u64(a0, a.DataLength(), b0, b.DataLength())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -204,26 +229,57 @@ XringNnrtDmaBufTensorHandle::XringNnrtDmaBufTensorHandle(
     uint32_t offset,
     uint32_t data_length,
     bool is_dmabuf,
-    std::vector<uint8_t> host_backing)
+    const struct xring_npu_dmabuf& owned_dmabuf)
     : dev_(std::move(dev)),
+      owner_session_id_(dev_ ? dev_->SessionId() : 0u),
       buf_info_(binfo),
+      owned_dmabuf_(owned_dmabuf),
       owned_dup_fd_(owned_dup_fd),
       mapped_fd_(binfo.fd),
       offset_(offset),
       data_length_(data_length),
-      is_dmabuf_(is_dmabuf),
-      host_backing_(std::move(host_backing)) {
+      is_dmabuf_(is_dmabuf) {
   spec_ = spec;
+  if (dev_ && dev_->RawSession() && buf_info_.handle != 0u) {
+    uint64_t bdev = 0u;
+    uint64_t bino = 0u;
+    if (xring_npu_buf_backing_id(dev_->RawSession(), buf_info_.handle, &bdev, &bino) == 0) {
+      has_backing_id_ = true;
+      backing_dev_ = bdev;
+      backing_ino_ = bino;
+    }
+  }
+  if (!has_backing_id_ && is_dmabuf_ && mapped_fd_ >= 0) {
+    struct stat st;
+    if (fstat(mapped_fd_, &st) == 0) {
+      has_backing_id_ = true;
+      backing_dev_ = static_cast<uint64_t>(st.st_dev);
+      backing_ino_ = static_cast<uint64_t>(st.st_ino);
+    }
+  }
 }
 
 XringNnrtDmaBufTensorHandle::~XringNnrtDmaBufTensorHandle() {
+  /*
+   * P1-16: unify hardware UNMAP and DMA-BUF backing teardown; if UNMAP fails,
+   * transfer owned_dmabuf_/owned_dup_fd_ to the quarantined runtime slot instead
+   * of closing the fd prematurely and causing kernel -EEXIST fd reuse collisions.
+   */
   if (dev_ && dev_->RawSession() && buf_info_.handle != 0u) {
-    (void)xring_npu_buf_unmap(dev_->RawSession(), buf_info_.handle);
+    (void)xring_npu_buf_unmap_or_quarantine(
+        dev_->RawSession(),
+        buf_info_.handle,
+        (owned_dmabuf_.fd >= 0) ? &owned_dmabuf_ : nullptr,
+        (owned_dup_fd_ >= 0) ? &owned_dup_fd_ : nullptr);
     buf_info_.handle = 0u;
-  }
-  if (owned_dup_fd_ >= 0) {
-    (void)close(owned_dup_fd_);
-    owned_dup_fd_ = -1;
+  } else {
+    if (dev_ && dev_->RawSession() && owned_dmabuf_.fd >= 0) {
+      (void)xring_npu_dmabuf_free(dev_->RawSession(), &owned_dmabuf_);
+    }
+    if (owned_dup_fd_ >= 0) {
+      (void)close(owned_dup_fd_);
+      owned_dup_fd_ = -1;
+    }
   }
 }
 
@@ -233,8 +289,19 @@ bool XringNnrtDmaBufTensorHandle::CopyDataToTensor(const void* data, uint32_t si
     /* Fail-Closed: zero-copy DMA-BUF tensors must be written via DMA-BUF mmap/sync, not hidden no-op copy. */
     return false;
   }
-  if (host_backing_.size() < size_in_bytes) return false;
-  std::memcpy(host_backing_.data(), data, size_in_bytes);
+  if (!dev_ || !dev_->RawSession() || owned_dmabuf_.fd < 0 ||
+      !owned_dmabuf_.cpu_ptr || owned_dmabuf_.size < size_in_bytes) {
+    return false;
+  }
+  if (xring_npu_dmabuf_sync(dev_->RawSession(), owned_dmabuf_.fd,
+                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE) != 0) {
+    return false;
+  }
+  std::memcpy(owned_dmabuf_.cpu_ptr, data, size_in_bytes);
+  if (xring_npu_dmabuf_sync(dev_->RawSession(), owned_dmabuf_.fd,
+                            XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE) != 0) {
+    return false;
+  }
   return true;
 }
 
@@ -244,8 +311,19 @@ bool XringNnrtDmaBufTensorHandle::CopyDataFromTensor(void* data) {
     /* Fail-Closed: zero-copy DMA-BUF tensors must be read via DMA-BUF mmap/sync, not hidden no-op copy. */
     return false;
   }
-  if (host_backing_.size() < data_length_) return false;
-  std::memcpy(data, host_backing_.data(), data_length_);
+  if (!dev_ || !dev_->RawSession() || owned_dmabuf_.fd < 0 ||
+      !owned_dmabuf_.cpu_ptr || owned_dmabuf_.size < data_length_) {
+    return false;
+  }
+  if (xring_npu_dmabuf_sync(dev_->RawSession(), owned_dmabuf_.fd,
+                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ) != 0) {
+    return false;
+  }
+  std::memcpy(data, owned_dmabuf_.cpu_ptr, data_length_);
+  if (xring_npu_dmabuf_sync(dev_->RawSession(), owned_dmabuf_.fd,
+                            XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ) != 0) {
+    return false;
+  }
   return true;
 }
 
@@ -256,9 +334,17 @@ XringNnrtExecutable::XringNnrtExecutable(
     std::weak_ptr<IExecutor> exec,
     struct xring_npu_nnrt_prepared_model* prepared,
     const struct xring_npu_nbg_info& info)
-    : dev_(std::move(dev)), prepared_(prepared), nbg_info_(info) {
+    : dev_(std::move(dev)),
+      owner_session_id_(dev_ ? dev_->SessionId() : 0u),
+      prepared_(prepared),
+      nbg_info_(info) {
   executor_ = std::move(exec);
   std::memset(&last_job_, 0, sizeof(last_job_));
+}
+
+bool XringNnrtExecutable::IsValid() const {
+  return prepared_ != nullptr && dev_ != nullptr && dev_->RawSession() != nullptr &&
+         owner_session_id_ != 0u && dev_->SessionId() == owner_session_id_;
 }
 
 XringNnrtExecutable::~XringNnrtExecutable() {
@@ -324,23 +410,82 @@ std::shared_ptr<ITensorHandle> XringNnrtExecutable::AllocateTensor(
     return nullptr;
   }
 
-  std::vector<uint8_t> backing(req_len, 0u);
-  if (data) {
-    std::memcpy(backing.data(), data, req_len);
+  struct xring_npu_session* sess = dev_->RawSession();
+  const bool is_mock = xring_npu_session_is_mock(sess);
+
+  /*
+   * P1-20: Real POSIX sessions MUST allocate a real kernel DMA-BUF and fail closed
+   * on any allocation, mmap, fstat, or map error; NEVER fall back to synthetic fds
+   * or host std::vector backing.
+   */
+  struct xring_npu_dmabuf owned_db{-1, 0u, nullptr};
+  int rc = xring_npu_dmabuf_alloc(sess, aligned, &owned_db);
+  if (rc != 0) {
+    last_err_ = rc;
+    return nullptr;
+  }
+  if (owned_db.fd < 0 || !owned_db.cpu_ptr || owned_db.size < req_len) {
+    (void)xring_npu_dmabuf_free(sess, &owned_db);
+    last_err_ = -EIO;
+    return nullptr;
+  }
+  if (!is_mock) {
+    struct stat st;
+    if (fstat(owned_db.fd, &st) != 0) {
+      int err = (errno != 0) ? -errno : -EBADF;
+      (void)xring_npu_dmabuf_free(sess, &owned_db);
+      last_err_ = err;
+      return nullptr;
+    }
   }
 
   struct xring_npu_buf_info binfo{};
-  int32_t synth_fd = AllocSyntheticHostFd();
-  int rc = xring_npu_buf_map_dmabuf(dev_->RawSession(), synth_fd, aligned,
-                                    XRING_NPU_MAP_FLAG_ALL, prot, true, &binfo);
+  bool quarantined = false;
+  /*
+   * P1-16 (B3): Atomically adopt owned_db into the quarantined runtime slot if
+   * MAP succeeded with invalid device addresses and rollback UNMAP failed.
+   */
+  rc = xring_npu_buf_map_dmabuf_or_adopt(sess, owned_db.fd, owned_db.size,
+                                         XRING_NPU_MAP_FLAG_ALL, prot, true,
+                                         &owned_db, nullptr, &binfo, &quarantined);
   if (rc != 0) {
+    if (!quarantined && owned_db.fd >= 0) {
+      (void)xring_npu_dmabuf_free(sess, &owned_db);
+    }
+    last_err_ = rc;
+    return nullptr;
+  }
+  if (!is_mock && (binfo.vip_da == 0u || binfo.mcu_da == 0u)) {
+    (void)xring_npu_buf_unmap_or_quarantine(sess, binfo.handle, &owned_db, nullptr);
+    last_err_ = -EIO;
+    return nullptr;
+  }
+
+  /*
+   * P1-14 (B1): Adapter strictly owns paired WRITE START -> init/copy -> WRITE END
+   * after DMA-BUF mapping so every allocated tensor has balanced write syncs and
+   * clean device-visible initial bytes even when data == nullptr.
+   */
+  rc = xring_npu_dmabuf_sync(sess, owned_db.fd,
+                             XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+  if (rc == 0) {
+    if (data) {
+      std::memcpy(owned_db.cpu_ptr, data, req_len);
+    } else {
+      std::memset(owned_db.cpu_ptr, 0, owned_db.size);
+    }
+    rc = xring_npu_dmabuf_sync(sess, owned_db.fd,
+                               XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+  }
+  if (rc != 0) {
+    (void)xring_npu_buf_unmap_or_quarantine(sess, binfo.handle, &owned_db, nullptr);
     last_err_ = rc;
     return nullptr;
   }
 
   return std::shared_ptr<XringNnrtDmaBufTensorHandle>(
       new XringNnrtDmaBufTensorHandle(dev_, tensor_spec, binfo, -1, 0u, req_len,
-                                      false, std::move(backing)));
+                                      false, owned_db));
 }
 
 std::shared_ptr<ITensorHandle> XringNnrtExecutable::ImportDmaBufTensor(
@@ -404,28 +549,51 @@ std::shared_ptr<ITensorHandle> XringNnrtExecutable::ImportDmaBufTensor(
     owned_dup = lifted;
   }
 
+  if (!xring_npu_session_is_mock(dev_->RawSession())) {
+    struct stat st;
+    if (fstat(map_fd, &st) != 0) {
+      int err = (errno != 0) ? -errno : -EBADF;
+      if (owned_dup >= 0) (void)close(owned_dup);
+      last_err_ = err;
+      return nullptr;
+    }
+  }
+
   struct xring_npu_buf_info binfo{};
-  int rc = xring_npu_buf_map_dmabuf(dev_->RawSession(), map_fd, aligned,
-                                    XRING_NPU_MAP_FLAG_ALL, prot,
-                                    /*guard_4k=*/true, &binfo);
+  bool quarantined = false;
+  /*
+   * P1-16 (B3): Transfer owned_dup to the quarantined runtime slot if MAP succeeded
+   * with invalid device addresses and rollback UNMAP failed; never close it early.
+   */
+  int rc = xring_npu_buf_map_dmabuf_or_adopt(
+      dev_->RawSession(), map_fd, aligned,
+      XRING_NPU_MAP_FLAG_ALL, prot,
+      /*guard_4k=*/true, nullptr,
+      (owned_dup >= 0) ? &owned_dup : nullptr,
+      &binfo, &quarantined);
   if (rc != 0) {
-    if (owned_dup >= 0) (void)close(owned_dup);
+    if (!quarantined && owned_dup >= 0) {
+      (void)close(owned_dup);
+      owned_dup = -1;
+    }
     last_err_ = rc;
     return nullptr;
   }
 
+  struct xring_npu_dmabuf no_owned_db{-1, 0u, nullptr};
   return std::shared_ptr<XringNnrtDmaBufTensorHandle>(
       new XringNnrtDmaBufTensorHandle(dev_, tensor_spec, binfo, owned_dup,
-                                      offset, req_len, true, std::vector<uint8_t>()));
+                                      offset, req_len, true, no_owned_db));
 }
 
 bool XringNnrtExecutable::Verify() {
   last_err_ = 0;
   verified_ = false;
-  if (!prepared_ || !dev_) {
-    last_err_ = -EINVAL;
+  if (!IsValid()) {
+    last_err_ = (!prepared_ || !dev_) ? -EINVAL : -ENODEV;
     return false;
   }
+  struct xring_npu_session* sess = dev_->RawSession();
   if (input_handles_.size() != nbg_info_.input_count ||
       output_handles_.size() != nbg_info_.output_count) {
     last_err_ = -EINVAL;
@@ -440,6 +608,21 @@ bool XringNnrtExecutable::Verify() {
     if (h->BufHandle() == 0u) {
       last_err_ = -EINVAL;
       return false;
+    }
+    /* P1-21: enforce strict device and session ownership isolation on every tensor binding. */
+    if (h->OwnerDevice().get() != dev_.get() ||
+        h->OwnerSessionId() == 0u ||
+        h->OwnerSessionId() != owner_session_id_ ||
+        h->OwnerSessionId() != dev_->SessionId()) {
+      last_err_ = -EXDEV;
+      return false;
+    }
+    {
+      struct xring_npu_buf_info qinfo{};
+      if (xring_npu_buf_query(sess, h->BufHandle(), &qinfo) != 0) {
+        last_err_ = -ENOENT;
+        return false;
+      }
     }
     if ((h->IommuProt() & XRING_NPU_IOMMU_READ) == 0u) {
       last_err_ = -EACCES;
@@ -469,6 +652,21 @@ bool XringNnrtExecutable::Verify() {
       last_err_ = -EINVAL;
       return false;
     }
+    /* P1-21: enforce strict device and session ownership isolation on every tensor binding. */
+    if (h->OwnerDevice().get() != dev_.get() ||
+        h->OwnerSessionId() == 0u ||
+        h->OwnerSessionId() != owner_session_id_ ||
+        h->OwnerSessionId() != dev_->SessionId()) {
+      last_err_ = -EXDEV;
+      return false;
+    }
+    {
+      struct xring_npu_buf_info qinfo{};
+      if (xring_npu_buf_query(sess, h->BufHandle(), &qinfo) != 0) {
+        last_err_ = -ENOENT;
+        return false;
+      }
+    }
     if ((h->IommuProt() & XRING_NPU_IOMMU_WRITE) == 0u) {
       last_err_ = -EACCES;
       return false;
@@ -487,24 +685,59 @@ bool XringNnrtExecutable::Verify() {
       }
     }
   }
+  /* P1-23: detect W/W and R/W overlaps including cross-fd dup() backing aliases. */
+  for (size_t i = 0; i < output_handles_.size(); ++i) {
+    auto oa = std::static_pointer_cast<XringNnrtDmaBufTensorHandle>(output_handles_[i]);
+    for (size_t j = i + 1u; j < output_handles_.size(); ++j) {
+      auto ob = std::static_pointer_cast<XringNnrtDmaBufTensorHandle>(output_handles_[j]);
+      if (HandlesOverlap(*oa, *ob)) {
+        last_err_ = -EADDRINUSE;
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < input_handles_.size(); ++i) {
+    auto ia = std::static_pointer_cast<XringNnrtDmaBufTensorHandle>(input_handles_[i]);
+    for (size_t j = 0; j < output_handles_.size(); ++j) {
+      auto ob = std::static_pointer_cast<XringNnrtDmaBufTensorHandle>(output_handles_[j]);
+      if (HandlesOverlap(*ia, *ob)) {
+        last_err_ = -EADDRINUSE;
+        return false;
+      }
+    }
+  }
   verified_ = true;
   return true;
 }
 
 bool XringNnrtExecutable::Submit(const std::shared_ptr<IExecutable>& ref, bool after) {
+  last_err_ = 0;
+  if (!IsValid()) {
+    last_err_ = -ENODEV;
+    return false;
+  }
   auto exec = executor_.lock();
   if (!exec) {
     last_err_ = -ENODEV;
     return false;
   }
-  return exec->Submit(shared_from_this(), ref, after);
+  bool ok = exec->Submit(shared_from_this(), ref, after);
+  if (!ok) {
+    auto xexec = std::static_pointer_cast<XringNnrtExecutor>(exec);
+    last_err_ = (xexec->LastError() != 0) ? xexec->LastError() : -EIO;
+  }
+  return ok;
 }
 
 bool XringNnrtExecutable::Trigger(bool async) {
-  (void)async;
   last_err_ = 0;
-  if (!prepared_ || !dev_) {
-    last_err_ = -EINVAL;
+  /* P1-22: explicitly reject unsupported async mode instead of silently running sync. */
+  if (async) {
+    last_err_ = -ENOTSUP;
+    return false;
+  }
+  if (!IsValid()) {
+    last_err_ = (!prepared_ || !dev_) ? -EINVAL : -ENODEV;
     return false;
   }
   if (!Verify()) {
@@ -581,6 +814,7 @@ XringNnrtExecutor::XringNnrtExecutor(std::shared_ptr<XringNnrtDevice> dev,
 }
 
 XringNnrtExecutor::~XringNnrtExecutor() {
+  owned_tasks_.clear();
   tasks_.clear();
 }
 
@@ -588,21 +822,38 @@ bool XringNnrtExecutor::Submit(const std::shared_ptr<IExecutable>& executable,
                                const std::shared_ptr<IExecutable>& ref,
                                bool after) {
   last_err_ = 0;
+  if (!xring_dev_ || !xring_dev_->RawSession()) {
+    last_err_ = -ENODEV;
+    return false;
+  }
   if (!executable) {
     last_err_ = -EINVAL;
     return false;
   }
+  /* P1-21: reject cross-device / cross-session or invalidated executables. */
+  if (executable->IsXringNnrtExecutable()) {
+    auto xex = std::static_pointer_cast<XringNnrtExecutable>(executable);
+    if (xex->OwnerDevice().get() != xring_dev_.get() ||
+        xex->OwnerSessionId() == 0u ||
+        xex->OwnerSessionId() != xring_dev_->SessionId()) {
+      last_err_ = -EXDEV;
+      return false;
+    }
+    if (!xex->IsValid()) {
+      last_err_ = -ENODEV;
+      return false;
+    }
+  }
   if (!ref) {
     tasks_.push_back(executable);
+    owned_tasks_.push_back(executable);
     return true;
   }
-  for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
-    if (it->lock() == ref) {
-      if (after) {
-        tasks_.insert(it + 1, executable);
-      } else {
-        tasks_.insert(it, executable);
-      }
+  for (size_t i = 0; i < owned_tasks_.size(); ++i) {
+    if (owned_tasks_[i] == ref) {
+      size_t pos = after ? (i + 1u) : i;
+      tasks_.insert(tasks_.begin() + static_cast<std::ptrdiff_t>(pos), executable);
+      owned_tasks_.insert(owned_tasks_.begin() + static_cast<std::ptrdiff_t>(pos), executable);
       return true;
     }
   }
@@ -612,22 +863,66 @@ bool XringNnrtExecutor::Submit(const std::shared_ptr<IExecutable>& executable,
 
 bool XringNnrtExecutor::Trigger(bool async) {
   last_err_ = 0;
+  /* P1-22: explicitly reject unsupported async mode without discarding queued tasks. */
+  if (async) {
+    last_err_ = -ENOTSUP;
+    return false;
+  }
+  if (!xring_dev_ || !xring_dev_->RawSession()) {
+    owned_tasks_.clear();
+    tasks_.clear();
+    last_err_ = -ENODEV;
+    return false;
+  }
+
+  /* Hold strong refs locally until execution finishes; never silently skip expired tasks. */
+  std::vector<std::shared_ptr<IExecutable>> local_owned;
+  std::vector<task> local_weak;
+  local_owned.swap(owned_tasks_);
+  local_weak.swap(tasks_);
+
+  const size_t count = (local_owned.size() >= local_weak.size())
+                           ? local_owned.size()
+                           : local_weak.size();
   bool all_ok = true;
-  for (size_t i = 0; i < tasks_.size(); ++i) {
-    auto ex = tasks_[i].lock();
-    if (!ex) continue;
-    if (!ex->Trigger(async)) {
+  for (size_t i = 0; i < count; ++i) {
+    std::shared_ptr<IExecutable> ex;
+    if (i < local_owned.size()) {
+      ex = local_owned[i];
+    } else {
+      ex = local_weak[i].lock();
+    }
+    if (!ex) {
+      all_ok = false;
+      last_err_ = -ENOENT;
+      break;
+    }
+    if (ex->IsXringNnrtExecutable()) {
+      auto xex = std::static_pointer_cast<XringNnrtExecutable>(ex);
+      if (xex->OwnerDevice().get() != xring_dev_.get() ||
+          xex->OwnerSessionId() == 0u ||
+          xex->OwnerSessionId() != xring_dev_->SessionId()) {
+        all_ok = false;
+        last_err_ = -EXDEV;
+        break;
+      }
+      if (!xex->IsValid()) {
+        all_ok = false;
+        last_err_ = -ENODEV;
+        break;
+      }
+    }
+    if (!ex->Trigger(false)) {
       all_ok = false;
       if (ex->IsXringNnrtExecutable()) {
         auto xex = std::static_pointer_cast<XringNnrtExecutable>(ex);
-        last_err_ = xex->LastError();
+        last_err_ = (xex->LastError() != 0) ? xex->LastError() : -EIO;
       } else {
         last_err_ = -EIO;
       }
       break;
     }
   }
-  tasks_.clear();
   return all_ok;
 }
 
@@ -746,7 +1041,9 @@ std::vector<char> XringNnrtExecutor::CompileToBinary(const std::shared_ptr<Graph
 
 XringNnrtDevice::XringNnrtDevice(struct xring_npu_nnrt_device* dev, uint32_t cores)
     : nnrt_dev_(dev) {
-  device_id_ = 0u;
+  struct xring_npu_session* s = dev ? xring_npu_nnrt_device_session(dev) : nullptr;
+  session_id_ = s ? xring_npu_session_id(s) : 0u;
+  device_id_ = static_cast<device_id_t>(session_id_ & 0xFFFFFFFFu);
   core_count_ = cores;
 }
 
@@ -774,8 +1071,10 @@ bool XringNnrtDevice::Submit(const std::shared_ptr<Graph>& graph) {
 }
 
 bool XringNnrtDevice::Trigger(bool async, async_callback cb) {
-  (void)async;
-  (void)cb;
+  if (async || cb != nullptr) {
+    last_err_ = -ENOTSUP;
+    return false;
+  }
   last_err_ = -ENOSYS;
   return false;
 }
@@ -803,6 +1102,7 @@ bool XringNnrtDevice::DeviceExit() {
     return false;
   }
   nnrt_dev_ = nullptr;
+  session_id_ = 0u;
   return true;
 }
 
@@ -838,6 +1138,16 @@ bool XringNnrtDevice::ProbeDeviceInfo(struct xring_npu_device_info* out_info) co
 
 struct xring_npu_session* XringNnrtDevice::RawSession() const {
   return nnrt_dev_ ? xring_npu_nnrt_device_session(nnrt_dev_) : nullptr;
+}
+
+uint64_t XringNnrtDevice::SessionId() const {
+  struct xring_npu_session* s = RawSession();
+  return s ? xring_npu_session_id(s) : 0u;
+}
+
+bool XringNnrtDevice::IsMockSession() const {
+  struct xring_npu_session* s = RawSession();
+  return s ? xring_npu_session_is_mock(s) : false;
 }
 
 /* ---------------- P0-5 Decoupled platform_dispatch ---------------- */

@@ -1484,7 +1484,37 @@ def main() -> int:
     run_cli(cli, ["encode-hevc-frame", "--in", str(hevc_nv64), "--out", str(wd / "ehb.h265"),
                   "--width", "64", "--height", "64", "--dev", "/dev/null", "--timeout-ms", "200"],
             ld, expect_rc=1)
-    print("S9f_PASS: VC9000E HEVC 8b Main + 10b Main 10 HDR Vivid + 7 A/B switches + ffmpeg/ffprobe + loopback E2E")
+
+    # R7.1 VC9000E swreg[5][9:8]=2'b01 implicit deblocking-override slice (0xAE 0xF0) CLI loopback E2E
+    for src_bs, fmt_exp, extra_flags in (
+        (h64_8_out, "nv12", []),
+        (h64_10_out, "p010", ["--strict-p010-low6"]),
+    ):
+        raw_bs = src_bs.read_bytes()
+        idr_pos = raw_bs.rfind(b"\x00\x00\x00\x01\x26\x01\xae\xc0")
+        assert idr_pos > 0, f"missing expected IDR slice header in {src_bs.name}"
+        sil_bs = bytearray(raw_bs)
+        sil_bs[idr_pos + 7] = 0xF0
+        sil_path = wd / f"sil_r7p1_{src_bs.name}"
+        sil_path.write_bytes(bytes(sil_bs))
+        jsil = json.loads(run_cli(cli, [
+            "decode-hevc-frame", "--in", str(sil_path), "--out", str(wd / f"sil_{src_bs.name}.{fmt_exp}"),
+            "--mock", *extra_flags, "--json",
+        ], ld).stdout)
+        assert jsil["status"] == "PASS" and jsil["out_fmt"] == fmt_exp
+        assert jsil["vcmd_words"] == 820 and jsil["swreg1_irq_status"] == "0x00001100"
+        assert jsil["mock_audit_passed"] is True and jsil["p010_low6_nonzero"] == 0
+        # Corrupt alignment padding bit (0xAE 0xF1) must stay strictly Fail-Closed
+        bad_sil = bytearray(sil_bs)
+        bad_sil[idr_pos + 7] = 0xF1
+        bad_sil_path = wd / f"bad_sil_r7p1_{src_bs.name}"
+        bad_sil_path.write_bytes(bytes(bad_sil))
+        run_cli(cli, [
+            "decode-hevc-frame", "--in", str(bad_sil_path), "--out", str(wd / "bad_sil.yuv"),
+            "--mock",
+        ], ld, expect_rc=1)
+
+    print("S9f_PASS: VC9000E HEVC 8b Main + 10b Main 10 HDR Vivid + 7 A/B switches + R7.1 implicit-override CLI + ffmpeg/ffprobe + loopback E2E")
 
     # S9g: VC9000D AV1 Main 8-bit (NV12) + 10-bit (P010 / cut_8bits) + Multi-Tile + Inter + Film Grain gate
     av1_8b = wd / "av1_64x64_8b.ivf"

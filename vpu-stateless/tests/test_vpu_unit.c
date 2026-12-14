@@ -10698,6 +10698,451 @@ static void test_vc9000e_hevc_8_10bit_encode(void)
     }
 }
 
+struct r7p1_venc_wrap_ctx {
+    struct xring_vpu_hevc_mock_venc *m;
+    struct xring_vpu_dev_ops         orig_ops;
+    size_t                           patched_calls;
+};
+
+static int r7p1_venc_wrap_open(void *u, const char *p)
+{
+    struct r7p1_venc_wrap_ctx *w = (struct r7p1_venc_wrap_ctx *)u;
+    return w->orig_ops.open_fn(w->m, p);
+}
+
+static int r7p1_venc_wrap_close(void *u, int fd)
+{
+    struct r7p1_venc_wrap_ctx *w = (struct r7p1_venc_wrap_ctx *)u;
+    return w->orig_ops.close_fn(w->m, fd);
+}
+
+static int r7p1_venc_wrap_read_reg(void *u, int fd, uint32_t off, uint32_t *out_w)
+{
+    struct r7p1_venc_wrap_ctx *w = (struct r7p1_venc_wrap_ctx *)u;
+    return w->orig_ops.read_regbuf_fn(w->m, fd, off, out_w);
+}
+
+static int r7p1_venc_wrap_write_cmd(void *u, int fd, uint16_t cid,
+                                    const uint32_t *words, size_t nwords)
+{
+    struct r7p1_venc_wrap_ctx *w = (struct r7p1_venc_wrap_ctx *)u;
+    return w->orig_ops.write_cmdbuf_fn(w->m, fd, cid, words, nwords);
+}
+
+static int r7p1_venc_wrap_ioctl(void *u, int fd, uint32_t req, void *arg)
+{
+    struct r7p1_venc_wrap_ctx *w = (struct r7p1_venc_wrap_ctx *)u;
+    int rc = w->orig_ops.ioctl_fn(w->m, fd, req, arg);
+
+    if (rc == 0 && req == XRING_VPU_VENC_IOC_LINK_RUN) {
+        uint64_t out_iova = 0u;
+        size_t i;
+
+        if (xring_vpu_addr64_decode_pair(w->m->last_swreg, XRING_VPU_HEVC_ENC_SWREG_COUNT,
+                                         59u, 8u, &out_iova) != 0)
+            return rc;
+
+        for (i = 0u; i < XRING_VPU_HEVC_ENC_MOCK_MAX_BUFS; i++) {
+            const struct xring_vpu_venc_mock_buf_entry *be = &w->m->bufs[i];
+            if (be->in_use && be->iova == out_iova && be->host_mem &&
+                w->m->status_words[9] >= 8u &&
+                be->host_mem[0] == 0x00u && be->host_mem[1] == 0x00u &&
+                be->host_mem[2] == 0x00u && be->host_mem[3] == 0x01u &&
+                be->host_mem[4] == 0x26u && be->host_mem[5] == 0x01u &&
+                be->host_mem[6] == 0xAEu && be->host_mem[7] == 0xC0u) {
+                /* Simulate silicon VC9000E swreg[5][9:8]=2'b01 (0xAE 0xF0) output. */
+                be->host_mem[6] = 0xAEu;
+                be->host_mem[7] = 0xF0u;
+                w->patched_calls++;
+                break;
+            }
+        }
+    }
+    return rc;
+}
+
+static size_t r7p1_unescape_rbsp(const uint8_t *ebsp, size_t elen,
+                                 uint8_t *rbsp, size_t rcap)
+{
+    size_t i;
+    size_t rp = 0u;
+    uint32_t zeros = 0u;
+
+    for (i = 0u; i < elen; i++) {
+        uint8_t b = ebsp[i];
+        if (zeros == 2u && b == 0x03u) {
+            zeros = 0u;
+            continue;
+        }
+        if (rp >= rcap)
+            return 0u;
+        rbsp[rp++] = b;
+        zeros = (b == 0x00u) ? (zeros + 1u) : 0u;
+    }
+    return rp;
+}
+
+static size_t r7p1_build_silicon_like_slice(const struct xring_vpu_hevc_enc_params *p,
+                                            bool implicit_override,
+                                            bool disable_dbf,
+                                            int32_t beta_div2,
+                                            int32_t tc_div2,
+                                            bool lf_across,
+                                            bool truncate_no_cabac,
+                                            bool flip_align_zero_bit,
+                                            bool clear_stop_bit,
+                                            uint8_t *out_nal,
+                                            size_t out_cap)
+{
+    uint8_t *mock_slice = (uint8_t *)calloc(1u, 16384u);
+    uint8_t *orig_rbsp = (uint8_t *)calloc(1u, 16384u);
+    uint8_t *new_rbsp = (uint8_t *)calloc(1u, 16384u);
+    struct xring_vpu_hevc_enc_params mp = *p;
+    size_t mock_len = 0u;
+    size_t orig_rlen = 0u;
+    size_t skip_hdr_bytes;
+    size_t cabac_len;
+    struct hevc_ut_bw bw;
+    size_t new_hdr_bytes;
+    size_t pos = 0u;
+
+    if (!mock_slice || !orig_rbsp || !new_rbsp) {
+        free(mock_slice);
+        free(orig_rbsp);
+        free(new_rbsp);
+        return 0u;
+    }
+    mp.qp = 26u;
+    if (xring_vpu_hevc_enc_synth_mock_idr_slice(&mp, true, mock_slice, 16384u, &mock_len) != 0 ||
+        mock_len < 9u) {
+        free(mock_slice);
+        free(orig_rbsp);
+        free(new_rbsp);
+        return 0u;
+    }
+    orig_rlen = r7p1_unescape_rbsp(mock_slice + 6u, mock_len - 6u, orig_rbsp, 16384u);
+    /* Mock synth emits 2-byte aligned header for IDR and 3-byte aligned header for CRA. */
+    skip_hdr_bytes = (mp.nal_unit_type == XRING_VPU_HEVC_NAL_IDR_W_RADL ||
+                      mp.nal_unit_type == XRING_VPU_HEVC_NAL_IDR_N_LP) ? 2u : 3u;
+    if (orig_rlen <= skip_hdr_bytes) {
+        free(mock_slice);
+        free(orig_rbsp);
+        free(new_rbsp);
+        return 0u;
+    }
+    cabac_len = orig_rlen - skip_hdr_bytes;
+
+    hevc_ut_bw_init(&bw, new_rbsp, 16384u);
+    hevc_ut_bw_bits(&bw, 1u, 1u); /* first_slice_segment_in_pic_flag */
+    hevc_ut_bw_bits(&bw, 0u, 1u); /* no_output_of_prior_pics_flag */
+    hevc_ut_bw_ue(&bw, 0u);       /* slice_pic_parameter_set_id */
+    hevc_ut_bw_ue(&bw, 2u);       /* slice_type = I */
+    if (mp.nal_unit_type != XRING_VPU_HEVC_NAL_IDR_W_RADL &&
+        mp.nal_unit_type != XRING_VPU_HEVC_NAL_IDR_N_LP) {
+        hevc_ut_bw_bits(&bw, 0u, 4u); /* poc_lsb */
+        hevc_ut_bw_bits(&bw, 0u, 1u); /* short_term_ref_pic_set_sps_flag */
+        hevc_ut_bw_ue(&bw, 0u);       /* num_negative_pics */
+        hevc_ut_bw_ue(&bw, 0u);       /* num_positive_pics */
+    }
+    if (mp.sao_enable) {
+        hevc_ut_bw_bits(&bw, 1u, 1u);
+        hevc_ut_bw_bits(&bw, 1u, 1u);
+    }
+    hevc_ut_bw_se(&bw, 0); /* slice_qp_delta */
+    if (!implicit_override)
+        hevc_ut_bw_bits(&bw, 1u, 1u); /* explicit deblocking_filter_override_flag=1 */
+    hevc_ut_bw_bits(&bw, disable_dbf ? 1u : 0u, 1u);
+    if (!disable_dbf) {
+        hevc_ut_bw_se(&bw, beta_div2);
+        hevc_ut_bw_se(&bw, tc_div2);
+    }
+    if (mp.sao_enable || !disable_dbf)
+        hevc_ut_bw_bits(&bw, lf_across ? 1u : 0u, 1u);
+    hevc_ut_bw_trail(&bw);
+    new_hdr_bytes = bw.bit_pos >> 3;
+
+    if (clear_stop_bit && new_hdr_bytes >= 2u)
+        new_rbsp[new_hdr_bytes - 1u] &= (uint8_t)~0x10u;
+    if (flip_align_zero_bit && new_hdr_bytes >= 2u)
+        new_rbsp[new_hdr_bytes - 1u] |= 0x01u;
+
+    if (!truncate_no_cabac) {
+        memcpy(new_rbsp + new_hdr_bytes, orig_rbsp + skip_hdr_bytes, cabac_len);
+        new_hdr_bytes += cabac_len;
+    }
+    if (out_cap >= 16u + new_hdr_bytes * 2u) {
+        pos = hevc_ut_append_nal(out_nal, 0u, mp.nal_unit_type, 0u, 1u,
+                                 new_rbsp, new_hdr_bytes, true);
+    }
+
+    free(mock_slice);
+    free(orig_rbsp);
+    free(new_rbsp);
+    return pos;
+}
+
+static void test_r7p1_vc9000e_hevc_implicit_dbf_loopback(void)
+{
+    struct {
+        uint32_t                        w;
+        uint32_t                        h;
+        enum xring_vpu_hevc_enc_pix_fmt fmt;
+        enum xring_vpu_hevc_enc_hdr_mode hdr;
+        uint8_t                         nal_type;
+        bool                            sao;
+        int32_t                         beta;
+        int32_t                         tc;
+    } cases[] = {
+        { 64u,   64u,   XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE,      XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 64u,   64u,   XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_PQ,  XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 128u,  128u,  XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_HLG, XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 854u,  480u,  XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE,      XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 1920u, 1080u, XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE,      XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 1920u, 1080u, XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_PQ,  XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 1920u, 1082u, XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_HDR10_PQ,  XRING_VPU_HEVC_NAL_IDR_W_RADL, false,  0,  0 },
+        { 64u,   64u,   XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE,      XRING_VPU_HEVC_NAL_IDR_W_RADL, true,   0,  0 },
+        { 64u,   64u,   XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_PQ,  XRING_VPU_HEVC_NAL_IDR_W_RADL, false, -3,  4 },
+        { 128u,  128u,  XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE,      XRING_VPU_HEVC_NAL_CRA_NUT,    false,  0,  0 },
+    };
+    uint8_t *stream = (uint8_t *)calloc(1u, 32768u);
+    uint8_t *slice_nal = (uint8_t *)calloc(1u, 24576u);
+    uint8_t hdr[XRING_VPU_HEVC_ENC_MAX_HDR_BYTES];
+    size_t idx;
+
+    CHECK(stream != NULL && slice_nal != NULL);
+    if (!stream || !slice_nal) {
+        free(stream);
+        free(slice_nal);
+        return;
+    }
+
+    /* 1. Positive matrix: self-encoded VPS/SPS/PPS/[SEI 137,144,4] + VC9000E implicit override slice */
+    for (idx = 0u; idx < sizeof(cases) / sizeof(cases[0]); idx++) {
+        struct xring_vpu_hevc_enc_params p;
+        size_t hlen = 0u;
+        size_t slen;
+        size_t tot;
+        struct xring_vpu_hevc_frame fr;
+        struct xring_vpu_hevc_stream_inspect si;
+        struct xring_vpu_hevc_decode_opts dopts;
+        struct xring_vpu_hevc_decode_result dres;
+        uint8_t *pix = NULL;
+        size_t plen = 0u;
+
+        xring_vpu_hevc_enc_params_default(&p, cases[idx].w, cases[idx].h, 26u, cases[idx].fmt);
+        p.hdr_mode = cases[idx].hdr;
+        p.nal_unit_type = cases[idx].nal_type;
+        p.sao_enable = cases[idx].sao;
+        CHECK(xring_vpu_hevc_enc_emit_headers_annexb(&p, hdr, sizeof(hdr), &hlen,
+                                                     NULL, NULL, NULL, NULL) == 0);
+        slen = r7p1_build_silicon_like_slice(&p, true, false,
+                                             cases[idx].beta, cases[idx].tc,
+                                             true, false, false, false,
+                                             slice_nal, 24576u);
+        CHECK(slen > 8u);
+        if (cases[idx].nal_type == XRING_VPU_HEVC_NAL_IDR_W_RADL &&
+            !cases[idx].sao && cases[idx].beta == 0 && cases[idx].tc == 0) {
+            CHECK(slice_nal[4] == 0x26u && slice_nal[5] == 0x01u &&
+                  slice_nal[6] == 0xAEu && slice_nal[7] == 0xF0u);
+        }
+        tot = hlen + slen;
+        CHECK(tot <= 32768u);
+        memcpy(stream, hdr, hlen);
+        memcpy(stream + hlen, slice_nal, slen);
+
+        CHECK(xring_vpu_hevc_parse_frame(stream, tot, &fr) == 0);
+        CHECK(fr.sps.display_width == cases[idx].w && fr.sps.display_height == cases[idx].h);
+        CHECK(fr.pps.deblocking_filter_override_enabled_flag == 1u);
+        CHECK(fr.slice.deblocking_filter_override_flag == 1u);
+        CHECK(fr.slice.slice_deblocking_filter_disabled_flag == 0u);
+        CHECK(fr.slice.slice_beta_offset_div2 == cases[idx].beta);
+        CHECK(fr.slice.slice_tc_offset_div2 == cases[idx].tc);
+        CHECK(fr.slice.slice_loop_filter_across_slices_enabled_flag == 1u);
+
+        CHECK(xring_vpu_hevc_inspect_stream(stream, tot, &si) == 0);
+        CHECK(si.single_frame_supported && si.reject_errno == 0 && si.vcl_count == 1u);
+
+        memset(&dopts, 0, sizeof(dopts));
+        dopts.mock_mode = true;
+        dopts.out_fmt = XRING_VPU_HEVC_OUT_AUTO;
+        CHECK(xring_vpu_hevc_decode_frame(stream, tot, &dopts, &pix, &plen, &dres) == 0);
+        CHECK(pix != NULL && dres.mock_audit_passed && dres.dec_rdy_int);
+        CHECK(dres.vcmd_word_count == 820u && dres.status_words[1] == 0x00001100u);
+        CHECK(dres.out_width == cases[idx].w && dres.out_height == cases[idx].h);
+        if (cases[idx].fmt == XRING_VPU_HEVC_ENC_FMT_P010)
+            CHECK(dres.out_fmt == XRING_VPU_HEVC_OUT_P010 && dres.p010_low6_nonzero == 0u);
+        else
+            CHECK(dres.out_fmt == XRING_VPU_HEVC_OUT_NV12);
+        free(pix);
+    }
+
+    /* 2. End-to-end encode_idr_frame(--verify-loopback) with injected 0xAE 0xF0 VC9000E slice */
+    {
+        struct {
+            uint32_t w;
+            uint32_t h;
+            enum xring_vpu_hevc_enc_pix_fmt fmt;
+            enum xring_vpu_hevc_enc_hdr_mode hdr;
+        } loop_cases[] = {
+            { 64u,  64u,  XRING_VPU_HEVC_ENC_FMT_NV12, XRING_VPU_HEVC_HDR_NONE },
+            { 64u,  64u,  XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_PQ },
+            { 128u, 128u, XRING_VPU_HEVC_ENC_FMT_P010, XRING_VPU_HEVC_HDR_VIVID_PQ },
+        };
+        size_t li;
+
+        for (li = 0u; li < sizeof(loop_cases) / sizeof(loop_cases[0]); li++) {
+            struct xring_vpu_hevc_mock_venc *mv =
+                (struct xring_vpu_hevc_mock_venc *)calloc(1u, sizeof(*mv));
+            struct r7p1_venc_wrap_ctx wctx;
+            struct xring_vpu_dev_ops wrapped_ops;
+            struct xring_vpu_dmabuf_ops dma_ops;
+            xring_vpu_read_status_fn st_fn = NULL;
+            void *st_ctx = NULL;
+            struct xring_vpu_hevc_enc_params p;
+            struct xring_vpu_hevc_encode_opts eopts;
+            struct xring_vpu_hevc_encode_result *eres =
+                (struct xring_vpu_hevc_encode_result *)calloc(1u, sizeof(*eres));
+            uint8_t *in_yuv = (uint8_t *)calloc(1u, 128u * 128u * 3u);
+            size_t in_len = 0u;
+            uint8_t *out_bs = NULL;
+            size_t out_len = 0u;
+
+            CHECK(mv != NULL && eres != NULL && in_yuv != NULL);
+            if (!mv || !eres || !in_yuv) {
+                free(mv); free(eres); free(in_yuv);
+                continue;
+            }
+            CHECK(xring_vpu_hevc_mock_venc_init(mv) == 0);
+            memset(&wctx, 0, sizeof(wctx));
+            wctx.m = mv;
+            xring_vpu_hevc_mock_venc_get_ops(mv, &wctx.orig_ops, &st_fn, &st_ctx, &dma_ops);
+            wrapped_ops.open_fn = r7p1_venc_wrap_open;
+            wrapped_ops.close_fn = r7p1_venc_wrap_close;
+            wrapped_ops.ioctl_fn = r7p1_venc_wrap_ioctl;
+            wrapped_ops.read_regbuf_fn = r7p1_venc_wrap_read_reg;
+            wrapped_ops.write_cmdbuf_fn = r7p1_venc_wrap_write_cmd;
+            wrapped_ops.user_ctx = &wctx;
+
+            CHECK(xring_vpu_hevc_enc_synth_input_pattern(loop_cases[li].w, loop_cases[li].h,
+                                                         loop_cases[li].fmt, 17u,
+                                                         in_yuv, 128u * 128u * 3u, &in_len) == 0);
+            xring_vpu_hevc_enc_params_default(&p, loop_cases[li].w, loop_cases[li].h, 26u,
+                                              loop_cases[li].fmt);
+            p.hdr_mode = loop_cases[li].hdr;
+            memset(&eopts, 0, sizeof(eopts));
+            eopts.mock_mode = true;
+            eopts.dev_ops = &wrapped_ops;
+            eopts.read_status_fn = st_fn;
+            eopts.status_ctx = st_ctx;
+            eopts.dmabuf_ops = &dma_ops;
+            eopts.verify_loopback = true;
+
+            CHECK(xring_vpu_hevc_encode_idr_frame(in_yuv, in_len, &p, &eopts,
+                                                  &out_bs, &out_len, eres) == 0);
+            CHECK(wctx.patched_calls == 1u);
+            CHECK(mv->audit_passed && mv->verified_checks > 0u &&
+                  eres->loopback_passed && eres->loopback_rc == 0);
+            CHECK(eres->loopback_vdec_swreg1 == 0x00001100u &&
+                  eres->loopback_p010_low6_nonzero == 0u);
+            CHECK(mv->open_count == mv->close_count && mv->alloc_count == mv->free_count);
+
+            free(out_bs);
+            xring_vpu_hevc_mock_venc_destroy(mv);
+            free(mv);
+            free(eres);
+            free(in_yuv);
+        }
+    }
+
+    /* 3. Negative Fail-Closed matrix: corrupt trailing alignment, missing stop bit,
+     *    out-of-range beta/tc, truncated empty CABAC, explicit override_flag=1 pad corruption,
+     *    PPS override_enabled=0 pad corruption, and bad SEI EPB all remain -EBADMSG (-74). */
+    {
+        struct xring_vpu_hevc_enc_params p;
+        size_t hlen = 0u;
+        size_t slen;
+        struct xring_vpu_hevc_frame fr;
+        struct xring_vpu_hevc_stream_inspect si;
+        struct hevc_ut_custom_cfg cfg;
+
+        xring_vpu_hevc_enc_params_default(&p, 64u, 64u, 26u, XRING_VPU_HEVC_ENC_FMT_P010);
+        p.hdr_mode = XRING_VPU_HEVC_HDR_VIVID_PQ;
+        CHECK(xring_vpu_hevc_enc_emit_headers_annexb(&p, hdr, sizeof(hdr), &hlen,
+                                                     NULL, NULL, NULL, NULL) == 0);
+        memcpy(stream, hdr, hlen);
+
+        /* 3a) Non-zero trailing alignment bits (0xAE 0xF1 / 0xAE 0xF8) */
+        slen = r7p1_build_silicon_like_slice(&p, true, false, 0, 0, true,
+                                             false, true, false, slice_nal, 24576u);
+        CHECK(slen > 8u && slice_nal[7] == 0xF1u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+        CHECK(xring_vpu_hevc_inspect_stream(stream, hlen + slen, &si) == 0 &&
+              !si.single_frame_supported && si.reject_errno == -EBADMSG);
+        stream[hlen + 7u] = 0xF8u;
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+
+        /* 3b) Missing alignment stop_bit (0xAE 0xE0) */
+        slen = r7p1_build_silicon_like_slice(&p, true, false, 0, 0, true,
+                                             false, false, true, slice_nal, 24576u);
+        CHECK(slen > 8u && slice_nal[7] == 0xE0u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+
+        /* 3c) Truncated header with zero CABAC payload bytes */
+        slen = r7p1_build_silicon_like_slice(&p, true, false, 0, 0, true,
+                                             true, false, false, slice_nal, 24576u);
+        CHECK(slen == 8u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+
+        /* 3d) Out-of-range slice_beta_offset_div2 / slice_tc_offset_div2 (|v| == 7) */
+        slen = r7p1_build_silicon_like_slice(&p, true, false, 7, 0, true,
+                                             false, false, false, slice_nal, 24576u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+        slen = r7p1_build_silicon_like_slice(&p, true, false, 0, -7, true,
+                                             false, false, false, slice_nal, 24576u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+
+        /* 3e) Explicit deblocking_filter_override_flag=1 with dirty pad bit (must NOT retry) */
+        slen = r7p1_build_silicon_like_slice(&p, false, false, 0, 0, true,
+                                             false, true, false, slice_nal, 24576u);
+        memcpy(stream + hlen, slice_nal, slen);
+        CHECK(xring_vpu_hevc_parse_frame(stream, hlen + slen, &fr) == -EBADMSG);
+
+        /* 3f) PPS override_enabled=0 with dirty pad bits (must NOT retry) */
+        hevc_ut_cfg_default(&cfg);
+        cfg.deblock_ctrl = 1u;
+        {
+            size_t clen = hevc_ut_build_custom(&cfg, stream);
+            CHECK(clen > 20u &&
+                  xring_vpu_hevc_parse_frame(stream, clen, &fr) == 0 &&
+                  stream[clen - 3u] == 0xE0u);
+            /* In hevc_ut_build_custom, PPS override_enabled=0 and slice ends with 2B payload */
+            stream[clen - 3u] |= 0x03u;
+            CHECK(xring_vpu_hevc_parse_frame(stream, clen, &fr) == -EBADMSG);
+        }
+
+        /* 3g) Malformed PREFIX_SEI (NAL 39) EPB must still Fail-Closed */
+        {
+            static const uint8_t bad_sei_hdr[] = {
+                0x00u, 0x00u, 0x00u, 0x01u, 0x4Eu, 0x01u, 0x00u, 0x00u, 0x02u, 0x80u
+            };
+            slen = r7p1_build_silicon_like_slice(&p, true, false, 0, 0, true,
+                                                 false, false, false, slice_nal, 24576u);
+            memcpy(stream, hdr, hlen);
+            memcpy(stream + hlen, bad_sei_hdr, sizeof(bad_sei_hdr));
+            memcpy(stream + hlen + sizeof(bad_sei_hdr), slice_nal, slen);
+            CHECK(xring_vpu_hevc_parse_frame(stream, hlen + sizeof(bad_sei_hdr) + slen, &fr) == -EBADMSG);
+        }
+    }
+
+    free(stream);
+    free(slice_nal);
+}
+
 struct av1_ut_bw {
     uint8_t *buf;
     size_t   cap;
@@ -13031,6 +13476,361 @@ static void test_r5_dmabuf_heap_sync_and_regressions(const char *tmp_dir)
     }
 }
 
+struct p1_27_sync_fail_ctx {
+    struct xring_vpu_dmabuf_ops inner;
+    uint32_t read_end_seen;
+    uint32_t fail_on_read_end; /* 1-based READ END call to fail */
+    int      fail_rc;
+};
+
+static int p1_27_open(void *u, const char *h, const char *i, void **o)
+{
+    struct p1_27_sync_fail_ctx *c = (struct p1_27_sync_fail_ctx *)u;
+    return c->inner.open_ctx_fn(c->inner.user_ctx, h, i, o);
+}
+
+static void p1_27_close(void *u, void *h)
+{
+    struct p1_27_sync_fail_ctx *c = (struct p1_27_sync_fail_ctx *)u;
+    c->inner.close_ctx_fn(c->inner.user_ctx, h);
+}
+
+static int p1_27_alloc(void *u, void *h, size_t sz, uint32_t fl, struct xring_vpu_dmabuf *b)
+{
+    struct p1_27_sync_fail_ctx *c = (struct p1_27_sync_fail_ctx *)u;
+    return c->inner.alloc_and_map_fn(c->inner.user_ctx, h, sz, fl, b);
+}
+
+static int p1_27_sync(void *u, void *h, struct xring_vpu_dmabuf *b, uint64_t fl)
+{
+    struct p1_27_sync_fail_ctx *c = (struct p1_27_sync_fail_ctx *)u;
+    if ((fl & (XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ)) ==
+        (XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ)) {
+        c->read_end_seen++;
+        if (c->fail_on_read_end > 0u && c->read_end_seen == c->fail_on_read_end)
+            return c->fail_rc;
+    }
+    return c->inner.sync_fn(c->inner.user_ctx, h, b, fl);
+}
+
+static void p1_27_free(void *u, void *h, struct xring_vpu_dmabuf *b)
+{
+    struct p1_27_sync_fail_ctx *c = (struct p1_27_sync_fail_ctx *)u;
+    c->inner.unmap_and_free_fn(c->inner.user_ctx, h, b);
+}
+
+struct p1_28_race_arg {
+    struct xring_vpu_session *sess;
+    struct mock_vdec         *mock;
+    atomic_int               *stop;
+    uint32_t                  tid;
+    int                       bad_rc;
+    uint32_t                  non_ready_hits;
+};
+
+static int p1_28_ioctl(void *ctx, int fd, uint32_t req, void *arg)
+{
+    int rc = mv_ioctl(ctx, fd, req, arg);
+    if (rc == 0 && req == XRING_VPU_IOC_GET_CMDBUF_PARAM && arg) {
+        struct xring_vpu_cmdbuf_mem_param *mp = (struct xring_vpu_cmdbuf_mem_param *)arg;
+        mp->status_cmdbuf_unit_size = XRING_VPU_VDEC_SLOT_BYTES;
+        mp->status_cmdbuf_total_size = XRING_VPU_VDEC_CMDBUF_POOL_SIZE;
+        mp->mmu_phy_status_cmdbuf_addr = 0x8F000000u;
+    } else if (rc == 0 && req == XRING_VPU_IOC_RESERVE_CMDBUF && arg) {
+        struct xring_vpu_vcmd_exchange_param *ex = (struct xring_vpu_vcmd_exchange_param *)arg;
+        ex->cmdbuf_id &= 3u;
+    }
+    return rc;
+}
+
+static int p1_28_dummy_slot_build(void *ctx, uint16_t cmdbuf_id, uint64_t status_slot_iova,
+                                  uint32_t *out_words, size_t max_words, size_t *out_wc)
+{
+    struct xring_vpu_vcmd_builder vb;
+    (void)ctx; (void)cmdbuf_id;
+    if (xring_vpu_vcmd_init(&vb, out_words, max_words) != 0)
+        return -EINVAL;
+    if (xring_vpu_vcmd_build_noop_v150(&vb, status_slot_iova ? status_slot_iova : UINT64_C(0x18F000000)) != 0)
+        return -ENOSPC;
+    *out_wc = vb.len_words;
+    return 0;
+}
+
+static void *p1_28_submit_worker(void *arg)
+{
+    struct p1_28_race_arg *a = (struct p1_28_race_arg *)arg;
+    struct xring_vpu_vcmd_builder vb;
+    uint32_t words[64];
+    size_t wc;
+    uint32_t exe = 0u;
+    uint32_t iter;
+
+    memset(words, 0, sizeof(words));
+    if (xring_vpu_vcmd_init(&vb, words, 64u) != 0 ||
+        xring_vpu_vcmd_build_noop_v150(&vb, UINT64_C(0x18F000000)) != 0) {
+        a->bad_rc = 1;
+        return NULL;
+    }
+    wc = vb.len_words;
+
+    for (iter = 0u; iter < 600u && !atomic_load(a->stop); iter++) {
+        int rc;
+        if ((a->tid & 1u) == 0u) {
+            rc = xring_vpu_session_submit_and_wait(a->sess, words, wc,
+                                                   XRING_VCMD_PRIO_NORMAL, 0u, &exe);
+        } else {
+            rc = xring_vpu_session_submit_slot_and_wait(a->sess, p1_28_dummy_slot_build, NULL,
+                                                        NULL, NULL, 0u, NULL, 0u,
+                                                        XRING_VCMD_PRIO_NORMAL, 0u,
+                                                        NULL, NULL, &exe);
+        }
+        if (rc == -EBADF || rc == -EIO) {
+            a->non_ready_hits++;
+        } else if (rc != 0) {
+            a->bad_rc = 1;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * baseline P1-27 & P1-28 regressions:
+ *   P1-27: H.264 IDR/stream and HEVC DMA-BUF READ END sync failure MUST NOT publish
+ *          frames or advance H.264 DPB state and MUST strictly propagate errno.
+ *   P1-28: Concurrent session close vs submit_and_wait / submit_slot_and_wait MUST
+ *          compute error code under s->lock (zero TSan data race on s->fd).
+ */
+static void test_wave3b_p1_27_and_p1_28(void)
+{
+    /* P1-27a: H.264 single-frame IDR READ END failure -> no frame published, errno propagated, 0 leaks */
+    {
+        uint8_t bs[512];
+        size_t bs_len = 0u;
+        struct xring_vpu_h264_mock_vdec *mv =
+            (struct xring_vpu_h264_mock_vdec *)calloc(1u, sizeof(*mv));
+        struct xring_vpu_dev_ops mdev;
+        struct xring_vpu_dmabuf_ops wdma;
+        struct p1_27_sync_fail_ctx fc;
+        xring_vpu_read_status_fn msfn = NULL;
+        void *msctx = NULL;
+        struct xring_vpu_h264_decode_opts opts;
+        struct xring_vpu_h264_decode_result dres;
+        uint8_t *nv12 = NULL;
+        size_t nv12_len = 0u;
+
+        CHECK(mv != NULL);
+        CHECK(xring_vpu_h264_synth_test_idr(64u, 64u, bs, sizeof(bs), &bs_len) == 0);
+        CHECK(xring_vpu_h264_mock_vdec_init(mv) == 0);
+        memset(&fc, 0, sizeof(fc));
+        fc.fail_on_read_end = 1u;
+        fc.fail_rc = -EIO;
+        xring_vpu_h264_mock_vdec_get_ops(mv, &mdev, &msfn, &msctx, &fc.inner);
+        memset(&wdma, 0, sizeof(wdma));
+        wdma.open_ctx_fn = p1_27_open; wdma.close_ctx_fn = p1_27_close;
+        wdma.alloc_and_map_fn = p1_27_alloc; wdma.sync_fn = p1_27_sync;
+        wdma.unmap_and_free_fn = p1_27_free; wdma.user_ctx = &fc;
+
+        memset(&opts, 0, sizeof(opts));
+        opts.mock_mode = true;
+        opts.dev_ops = &mdev;
+        opts.dmabuf_ops = &wdma;
+        opts.read_status_fn = msfn;
+        opts.status_ctx = msctx;
+
+        CHECK(xring_vpu_h264_decode_idr_frame(bs, bs_len, &opts, &nv12, &nv12_len, &dres) == -EIO);
+        CHECK(fc.read_end_seen == 1u);
+        CHECK(nv12 == NULL && nv12_len == 0u);
+        CHECK(dres.nv12_size == 0u && dres.out_width == 0u);
+        CHECK(mv->alloc_count > 0u && mv->alloc_count == mv->free_count);
+
+        /* Positive control: without fault injection, same mock decodes cleanly */
+        fc.fail_on_read_end = 0u;
+        fc.read_end_seen = 0u;
+        CHECK(xring_vpu_h264_decode_idr_frame(bs, bs_len, &opts, &nv12, &nv12_len, &dres) == 0);
+        CHECK(nv12 != NULL && nv12_len == 6144u && dres.out_width == 64u);
+        free(nv12);
+        CHECK(mv->alloc_count == mv->free_count);
+        xring_vpu_h264_mock_vdec_destroy(mv);
+        free(mv);
+    }
+
+    /* P1-27b: H.264 multi-frame I+P stream READ END failure on frame 0 and frame 1 -> no publish, no DPB advance */
+    {
+        struct ut_p2_sps_cfg sc;
+        struct ut_p2_pps_cfg pc;
+        struct ut_p2_slice_cfg sl0, sl1;
+        uint8_t strm[512];
+        size_t slen;
+        uint32_t fail_idx;
+
+        memset(&sc, 0, sizeof(sc));
+        memset(&pc, 0, sizeof(pc));
+        memset(&sl0, 0, sizeof(sl0));
+        sc.profile_idc = 77u; sc.chroma_format_idc = 1u; sc.max_num_ref_frames = 2u;
+        sc.mb_w = 4u; sc.mb_h = 4u;
+        pc.cabac = 1u;
+        sl0.nal_ref_idc = 3u; sl0.nal_unit_type = 5u; sl0.slice_type = 7u; sl0.cabac = 1u;
+        sl1 = sl0; sl1.nal_ref_idc = 2u; sl1.nal_unit_type = 1u; sl1.slice_type = 0u;
+        sl1.frame_num = 1u; sl1.poc_lsb = 2u;
+        slen = ut_p2_emit_sps(strm, 0u, sizeof(strm), &sc);
+        slen = ut_p2_emit_pps(strm, slen, sizeof(strm), &pc);
+        slen = ut_p2_emit_slice(strm, slen, sizeof(strm), &sl0);
+        slen = ut_p2_emit_slice(strm, slen, sizeof(strm), &sl1);
+        CHECK(slen > 32u);
+
+        for (fail_idx = 1u; fail_idx <= 2u; fail_idx++) {
+            struct xring_vpu_h264_mock_vdec *mv =
+                (struct xring_vpu_h264_mock_vdec *)calloc(1u, sizeof(*mv));
+            struct xring_vpu_h264_stream_result *sres =
+                (struct xring_vpu_h264_stream_result *)calloc(1u, sizeof(*sres));
+            struct xring_vpu_dev_ops mdev;
+            struct xring_vpu_dmabuf_ops wdma;
+            struct p1_27_sync_fail_ctx fc;
+            xring_vpu_read_status_fn msfn = NULL;
+            void *msctx = NULL;
+            struct xring_vpu_h264_decode_opts opts;
+            uint8_t *nv12 = NULL;
+            size_t nv12_len = 0u;
+
+            CHECK(mv != NULL && sres != NULL);
+            CHECK(xring_vpu_h264_mock_vdec_init(mv) == 0);
+            memset(&fc, 0, sizeof(fc));
+            fc.fail_on_read_end = fail_idx;
+            fc.fail_rc = (fail_idx == 1u) ? -EIO : -EFAULT;
+            xring_vpu_h264_mock_vdec_get_ops(mv, &mdev, &msfn, &msctx, &fc.inner);
+            memset(&wdma, 0, sizeof(wdma));
+            wdma.open_ctx_fn = p1_27_open; wdma.close_ctx_fn = p1_27_close;
+            wdma.alloc_and_map_fn = p1_27_alloc; wdma.sync_fn = p1_27_sync;
+            wdma.unmap_and_free_fn = p1_27_free; wdma.user_ctx = &fc;
+
+            memset(&opts, 0, sizeof(opts));
+            opts.mock_mode = true;
+            opts.dev_ops = &mdev;
+            opts.dmabuf_ops = &wdma;
+            opts.read_status_fn = msfn;
+            opts.status_ctx = msctx;
+
+            CHECK(xring_vpu_h264_decode_stream(strm, slen, &opts, &nv12, &nv12_len, sres) == fc.fail_rc);
+            CHECK(nv12 == NULL && nv12_len == 0u);
+            CHECK(sres->total_nv12_bytes == 0u);
+            /* Failed frame MUST NOT advance DPB or increment frames_decoded / frames_recorded */
+            CHECK(sres->frames_decoded == fail_idx - 1u);
+            CHECK(sres->frames_recorded == fail_idx - 1u);
+            CHECK(fc.read_end_seen == fail_idx);
+            CHECK(mv->alloc_count > 0u && mv->alloc_count == mv->free_count);
+
+            xring_vpu_h264_mock_vdec_destroy(mv);
+            free(sres);
+            free(mv);
+        }
+    }
+
+    /* P1-27c: HEVC Main & Main10 READ END failure -> no pixels published, errno propagated, 0 leaks */
+    {
+        int m10;
+        for (m10 = 0; m10 <= 1; m10++) {
+            uint8_t bs[512];
+            size_t bs_len = 0u;
+            struct xring_vpu_hevc_mock_vdec *mv =
+                (struct xring_vpu_hevc_mock_vdec *)calloc(1u, sizeof(*mv));
+            struct xring_vpu_dev_ops mdev;
+            struct xring_vpu_dmabuf_ops wdma;
+            struct p1_27_sync_fail_ctx fc;
+            xring_vpu_read_status_fn msfn = NULL;
+            void *msctx = NULL;
+            struct xring_vpu_hevc_decode_opts opts;
+            struct xring_vpu_hevc_decode_result hres;
+            uint8_t *pix = NULL;
+            size_t plen = 0u;
+
+            CHECK(mv != NULL);
+            CHECK(xring_vpu_hevc_synth_test_idr(64u, 64u, m10 != 0, bs, sizeof(bs), &bs_len) == 0);
+            CHECK(xring_vpu_hevc_mock_vdec_init(mv) == 0);
+            memset(&fc, 0, sizeof(fc));
+            fc.fail_on_read_end = 1u;
+            fc.fail_rc = -EIO;
+            xring_vpu_hevc_mock_vdec_get_ops(mv, &mdev, &msfn, &msctx, &fc.inner);
+            memset(&wdma, 0, sizeof(wdma));
+            wdma.open_ctx_fn = p1_27_open; wdma.close_ctx_fn = p1_27_close;
+            wdma.alloc_and_map_fn = p1_27_alloc; wdma.sync_fn = p1_27_sync;
+            wdma.unmap_and_free_fn = p1_27_free; wdma.user_ctx = &fc;
+
+            memset(&opts, 0, sizeof(opts));
+            opts.mock_mode = true;
+            opts.out_fmt = XRING_VPU_HEVC_OUT_AUTO;
+            opts.dev_ops = &mdev;
+            opts.dmabuf_ops = &wdma;
+            opts.read_status_fn = msfn;
+            opts.status_ctx = msctx;
+
+            CHECK(xring_vpu_hevc_decode_frame(bs, bs_len, &opts, &pix, &plen, &hres) == -EIO);
+            CHECK(fc.read_end_seen == 1u);
+            CHECK(pix == NULL && plen == 0u && hres.out_bytes == 0u);
+            CHECK(mv->alloc_count == 8u && mv->free_count == 8u);
+
+            xring_vpu_hevc_mock_vdec_destroy(mv);
+            free(mv);
+        }
+    }
+
+    /* P1-28: TSan race check between submit[_slot]_and_wait(FAULT) and concurrent session_close() */
+    {
+        struct mock_vdec m;
+        struct xring_vpu_dev_ops ops;
+        struct xring_vpu_session s;
+        pthread_t th[4];
+        struct p1_28_race_arg ra[4];
+        atomic_int stop_flag = 0;
+        uint32_t round;
+        int i;
+
+        init_mock(&m, 0x90010000u, 0x1FDEu);
+        memset(&ops, 0, sizeof(ops));
+        ops.open_fn = mv_open; ops.close_fn = mv_close; ops.ioctl_fn = p1_28_ioctl;
+        ops.read_regbuf_fn = mv_read_reg; ops.write_cmdbuf_fn = mv_write_cmd;
+        ops.user_ctx = &m;
+
+        CHECK(xring_vpu_session_init(&s, &ops, 0x8888ULL) == 0);
+        CHECK(xring_vpu_session_open(&s, "/dev/xring_vdec", XRING_VCMD_MOD_DECODER, NULL) == 0);
+        /* Force FAULT state while fd >= 0 so submit workers take the non-READY early exit path */
+        pthread_mutex_lock(&s.lock);
+        s.state = XRING_VPU_DEV_FAULT;
+        pthread_mutex_unlock(&s.lock);
+
+        for (i = 0; i < 4; i++) {
+            ra[i].sess = &s;
+            ra[i].mock = &m;
+            ra[i].stop = &stop_flag;
+            ra[i].tid = (uint32_t)i;
+            ra[i].bad_rc = 0;
+            ra[i].non_ready_hits = 0u;
+            CHECK(pthread_create(&th[i], NULL, p1_28_submit_worker, &ra[i]) == 0);
+        }
+
+        for (round = 0u; round < 120u; round++) {
+            CHECK(xring_vpu_session_close(&s) == 0);
+            if (xring_vpu_session_open(&s, "/dev/xring_vdec", XRING_VCMD_MOD_DECODER, NULL) == 0) {
+                pthread_mutex_lock(&s.lock);
+                s.state = XRING_VPU_DEV_FAULT;
+                pthread_mutex_unlock(&s.lock);
+            }
+        }
+        atomic_store(&stop_flag, 1);
+        {
+            uint32_t total_non_ready = 0u;
+            for (i = 0; i < 4; i++) {
+                pthread_join(th[i], NULL);
+                CHECK(ra[i].bad_rc == 0);
+                total_non_ready += ra[i].non_ready_hits;
+            }
+            CHECK(total_non_ready > 0u);
+        }
+        xring_vpu_session_destroy(&s);
+        pthread_mutex_destroy(&m.mu);
+    }
+}
+
 static int ut_count_open_fds(void)
 {
     int fd;
@@ -13065,8 +13865,10 @@ int main(int argc, char **argv)
     test_vc9000e_h264_encode();
     test_vp9_8_10bit_decode();
     test_vc9000e_hevc_8_10bit_encode();
+    test_r7p1_vc9000e_hevc_implicit_dbf_loopback();
     test_av1_8_10bit_decode();
     test_r5_dmabuf_heap_sync_and_regressions(tmp_dir);
+    test_wave3b_p1_27_and_p1_28();
     test_concurrency_tsan(tmp_dir);
     test_fuzz_20000_rounds();
 

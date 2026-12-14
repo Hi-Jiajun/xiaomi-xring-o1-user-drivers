@@ -48,7 +48,7 @@ test: $(BUILD_DIR)/libxrisp_cdi.a
 		-o $(BUILD_DIR)/test_cdi_v4l2_relorder
 	$(BUILD_DIR)/test_cdi_v4l2_relorder $(BUILD_DIR)/ut_rel_tmp
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -pthread $(INC) \
-		tests/test_cdi_step9_raw10.c $(BUILD_DIR)/libxrisp_cdi.a \
+		-DXRISP_RAW_CTL_EMBED_TEST tests/test_cdi_step9_raw10.c src/xrisp_raw_ctl_main.c $(BUILD_DIR)/libxrisp_cdi.a \
 		-Wl,--wrap=openat,--wrap=__openat_2,--wrap=fstat,--wrap=ioctl,--wrap=mmap,--wrap=munmap,--wrap=poll,--wrap=__poll_chk,--wrap=close \
 		-o $(BUILD_DIR)/test_cdi_step9_raw10
 	$(BUILD_DIR)/test_cdi_step9_raw10 $(BUILD_DIR)/ut_s9_tmp

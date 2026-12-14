@@ -1476,13 +1476,25 @@ static int cmd_probe(int argc, char **argv)
             diag.rsp_opcode = (rc == 0) ? XRISP_RSP_PROBE : 0u;
             diag.err_code = rc;
         }
+        int pd_rc = 0;
+        int td_rc;
         (void)xrisp_cdi_get_stats(sess, &stats);
-        xrisp_cdi_destroy(sess);
+        td_rc = xrisp_cdi_destroy_ex(sess, &pd_rc);
         g_atexit_active_sess = NULL;
         if (sig_installed) {
             (void)sigaction(SIGINT, &old_int, NULL);
             (void)sigaction(SIGTERM, &old_term, NULL);
             (void)sigaction(SIGHUP, &old_hup, NULL);
+        }
+        if (rc == 0 && (pd_rc != 0 || td_rc != 0)) {
+            int eff_pd = (pd_rc != 0) ? pd_rc : td_rc;
+            rc = eff_pd;
+            diag.err_code = eff_pd;
+            fprintf(stderr, "error: ISP_PROBE succeeded but hardware power-down teardown failed: %s (%d)\n",
+                    strerror(-eff_pd), eff_pd);
+        } else if (rc != 0 && pd_rc != 0) {
+            fprintf(stderr, "error: hardware power-down teardown also failed: %s (%d)\n",
+                    strerror(-pd_rc), pd_rc);
         }
     }
     free(sm_buf);
@@ -1965,10 +1977,27 @@ static int cmd_capture(int argc, char **argv)
 
     memset(&stats, 0, sizeof(stats));
     (void)xrisp_cdi_get_stats(sess, &stats);
-    xrisp_cdi_destroy(sess);
-    if (v4l2_path != NULL)
-        g_atexit_active_sess = NULL;
-    sess = NULL;
+    {
+        int pd_rc = 0;
+        int td_rc = xrisp_cdi_destroy_ex(sess, &pd_rc);
+        if (v4l2_path != NULL)
+            g_atexit_active_sess = NULL;
+        sess = NULL;
+        if (pd_rc != 0 || td_rc != 0) {
+            int eff_pd = (pd_rc != 0) ? pd_rc : td_rc;
+            fprintf(stderr, "error: capture succeeded but hardware power-down teardown failed: %s (%d)\n",
+                    strerror(-eff_pd), eff_pd);
+            if (as_json) {
+                printf("{\"ok\":false,\"error\":\"hardware_powerdown_failed\","
+                       "\"capture_ok\":true,\"hw_powerdown_ok\":false,\"hw_powerdown_err\":%d,"
+                       "\"cam_id\":%u,\"pipe_id\":%u,\"frames\":%u}\n",
+                       eff_pd, cam_id, pipe_id, frames);
+            }
+            free(raw_buf);
+            free(pix_buf);
+            return 1;
+        }
+    }
 
     if (as_json) {
         printf("{\"ok\":true,\"cam_id\":%u,\"pipe_id\":%u,\"width\":%u,\"height\":%u,"
@@ -2307,15 +2336,53 @@ static void print_raw10_create_pipe_hex(const xrisp_cdi_raw10_diag_t *d)
         printf("%02x", (unsigned)d->create_pipe_payload[i]);
 }
 
-static void emit_raw10_json(bool ok, const char *mode_name, const char *err_code_str,
-                            const char *msg, const xrisp_cdi_raw10_diag_t *d,
-                            const xrisp_raw10_stats_t *st, bool have_stats)
+typedef struct {
+    bool capture_ok;
+    int  capture_rc;
+    int  sensor_powerdown_rc;
+    int  isp_powerdown_rc;
+    int  teardown_rc;
+    int  file_write_rc;
+} raw10_outcome_t;
+
+static int raw10_outcome_eff_pd_rc(const raw10_outcome_t *o)
 {
+    if (!o)
+        return 0;
+    if (o->sensor_powerdown_rc != 0)
+        return o->sensor_powerdown_rc;
+    if (o->isp_powerdown_rc != 0)
+        return o->isp_powerdown_rc;
+    return o->teardown_rc;
+}
+
+static void emit_raw10_json_outcome(bool ok, const char *mode_name, const char *err_code_str,
+                                    const char *msg, const xrisp_cdi_raw10_diag_t *d,
+                                    const xrisp_raw10_stats_t *st, bool have_stats,
+                                    const raw10_outcome_t *outcome)
+{
+    int eff_pd_rc = raw10_outcome_eff_pd_rc(outcome);
+    bool cap_ok = outcome ? outcome->capture_ok : ok;
+    int cap_err = outcome ? outcome->capture_rc : (ok ? 0 : d->err_code);
+    int sns_pd_err = outcome ? outcome->sensor_powerdown_rc : 0;
+    int isp_pd_err = outcome ? outcome->isp_powerdown_rc : 0;
+    int fw_err = outcome ? outcome->file_write_rc : 0;
+
     printf("{\"ok\":%s,\"mode\":", ok ? "true" : "false");
     print_json_str(mode_name);
     printf(",\"stage\":");
     print_json_str(xrisp_raw10_stage_name(d->stage));
-    printf(",\"err\":%d", d->err_code);
+    printf(",\"err\":%d,\"capture_ok\":%s,\"capture_err\":%d,"
+           "\"hw_powerdown_ok\":%s,\"hw_powerdown_err\":%d,"
+           "\"sensor_powerdown_ok\":%s,\"sensor_powerdown_err\":%d,"
+           "\"isp_powerdown_ok\":%s,\"isp_powerdown_err\":%d,"
+           "\"file_write_ok\":%s,\"file_write_err\":%d",
+           d->err_code,
+           cap_ok ? "true" : "false", cap_err,
+           (eff_pd_rc == 0) ? "true" : "false", eff_pd_rc,
+           (sns_pd_err == 0) ? "true" : "false", sns_pd_err,
+           (isp_pd_err == 0) ? "true" : "false", isp_pd_err,
+           (fw_err == 0) ? "true" : "false", fw_err);
     if (!ok) {
         printf(",\"error\":");
         print_json_str(err_code_str ? err_code_str : "capture_raw10_failed");
@@ -2495,6 +2562,17 @@ static void emit_raw10_json(bool ok, const char *mode_name, const char *err_code
     printf("}\n");
 }
 
+static void emit_raw10_json(bool ok, const char *mode_name, const char *err_code_str,
+                            const char *msg, const xrisp_cdi_raw10_diag_t *d,
+                            const xrisp_raw10_stats_t *st, bool have_stats)
+{
+    raw10_outcome_t o;
+    memset(&o, 0, sizeof(o));
+    o.capture_ok = ok;
+    o.capture_rc = ok ? 0 : d->err_code;
+    emit_raw10_json_outcome(ok, mode_name, err_code_str, msg, d, st, have_stats, &o);
+}
+
 static const char *classify_raw10_err(const xrisp_cdi_raw10_diag_t *d, int rc)
 {
     if (d->tuning_swapped)
@@ -2645,7 +2723,10 @@ static int cmd_capture_raw10(int argc, char **argv)
     bool hup_installed = false;
     bool have_stats = false;
     int i, rc = 0;
+    raw10_outcome_t outcome;
     int exit_code = 1;
+
+    memset(&outcome, 0, sizeof(outcome));
 
     memset(&diag, 0, sizeof(diag));
     for (i = 0; i < argc; ++i) {
@@ -3103,8 +3184,13 @@ static int cmd_capture_raw10(int argc, char **argv)
             fprintf(stderr, "error: open mock failed: %s (%d)\n", strerror(-rc), rc);
             goto cleanup;
         }
-        rc = xrisp_cdi_capture_raw10_ex(sess, &opts, raw_buf, diag.frame_bytes, &diag, stats);
-        xrisp_cdi_destroy(sess);
+        outcome.capture_rc = xrisp_cdi_capture_raw10_ex(sess, &opts, raw_buf, diag.frame_bytes, &diag, stats);
+        outcome.teardown_rc = xrisp_cdi_destroy_detail(sess,
+                                                       &outcome.sensor_powerdown_rc,
+                                                       &outcome.isp_powerdown_rc);
+        if (diag.power_down_rc != 0 && outcome.sensor_powerdown_rc == 0)
+            outcome.sensor_powerdown_rc = diag.power_down_rc;
+        outcome.capture_ok = (outcome.capture_rc == 0);
         sess = NULL;
     } else {
         struct sigaction sa;
@@ -3128,41 +3214,73 @@ static int cmd_capture_raw10(int argc, char **argv)
         if (rc != 0) {
             diag.stage = XRISP_RAW10_STAGE_OPEN_TRANSPORT;
             diag.err_code = rc;
+            outcome.capture_ok = false;
+            outcome.capture_rc = rc;
             if (g_probe_stop_sig != 0)
                 diag.interrupted = 1u;
             zero_raw10_diag_iovas(&diag);
             if (as_json)
-                emit_raw10_json(false, mode_name, "open_transport_failed",
-                                "open V4L2 xrisp-manager failed", &diag, NULL, false);
+                emit_raw10_json_outcome(false, mode_name, "open_transport_failed",
+                                        "open V4L2 xrisp-manager failed", &diag, NULL, false,
+                                        &outcome);
             fprintf(stderr, "error: open %s failed: %s (%d)\n", v4l2_path, strerror(-rc), rc);
             goto cleanup;
         }
         g_atexit_active_sess = sess;
-        rc = xrisp_cdi_capture_raw10_ex(sess, &opts, raw_buf, diag.frame_bytes, &diag, stats);
-        xrisp_cdi_destroy(sess);
+        outcome.capture_rc = xrisp_cdi_capture_raw10_ex(sess, &opts, raw_buf, diag.frame_bytes, &diag, stats);
+        outcome.teardown_rc = xrisp_cdi_destroy_detail(sess,
+                                                       &outcome.sensor_powerdown_rc,
+                                                       &outcome.isp_powerdown_rc);
+        if (diag.power_down_rc != 0 && outcome.sensor_powerdown_rc == 0)
+            outcome.sensor_powerdown_rc = diag.power_down_rc;
+        outcome.capture_ok = (outcome.capture_rc == 0);
         g_atexit_active_sess = NULL;
         sess = NULL;
     }
 
-    if (rc != 0) {
-        const char *ec = classify_raw10_err(&diag, rc);
-        if (as_json)
-            emit_raw10_json(false, mode_name, ec, "step9 RAW10 capture failed",
-                            &diag, NULL, false);
-        fprintf(stderr, "error: capture-raw10 failed at %s (%s): %s (%d)\n",
-                xrisp_raw10_stage_name(diag.stage), ec, strerror(-rc), rc);
-        goto cleanup;
+    {
+        int eff_pd_rc = raw10_outcome_eff_pd_rc(&outcome);
+        if (outcome.capture_rc != 0) {
+            const char *ec = classify_raw10_err(&diag, outcome.capture_rc);
+            if (as_json)
+                emit_raw10_json_outcome(false, mode_name, ec,
+                                        eff_pd_rc != 0
+                                            ? "step9 RAW10 capture failed and hardware power-down teardown failed"
+                                            : "step9 RAW10 capture failed",
+                                        &diag, NULL, false, &outcome);
+            fprintf(stderr, "error: capture-raw10 failed at %s (%s): %s (%d)\n",
+                    xrisp_raw10_stage_name(diag.stage), ec,
+                    strerror(-outcome.capture_rc), outcome.capture_rc);
+            if (eff_pd_rc != 0) {
+                fprintf(stderr,
+                        "error: hardware power-down teardown also failed (sensor=%d isp=%d): %s (%d)\n",
+                        outcome.sensor_powerdown_rc, outcome.isp_powerdown_rc,
+                        strerror(-eff_pd_rc), eff_pd_rc);
+            }
+            goto cleanup;
+        }
     }
     have_stats = (diag.raw_bytes_read == (size_t)diag.frame_bytes);
 
     if (out_raw) {
         rc = xrisp_write_file_atomic(out_raw, raw_buf, diag.raw_bytes_read);
         if (rc != 0) {
+            int eff_pd_rc = raw10_outcome_eff_pd_rc(&outcome);
+            outcome.file_write_rc = rc;
             diag.err_code = rc;
             if (as_json)
-                emit_raw10_json(false, mode_name, "write_raw_failed",
-                                "write --out-raw failed", &diag, stats, have_stats);
+                emit_raw10_json_outcome(false, mode_name, "write_raw_failed",
+                                        eff_pd_rc != 0
+                                            ? "write --out-raw failed and hardware power-down teardown failed"
+                                            : "write --out-raw failed",
+                                        &diag, stats, have_stats, &outcome);
             fprintf(stderr, "error: write --out-raw failed: %s (%d)\n", strerror(-rc), rc);
+            if (eff_pd_rc != 0) {
+                fprintf(stderr,
+                        "error: hardware power-down teardown also failed (sensor=%d isp=%d): %s (%d)\n",
+                        outcome.sensor_powerdown_rc, outcome.isp_powerdown_rc,
+                        strerror(-eff_pd_rc), eff_pd_rc);
+            }
             goto cleanup;
         }
     }
@@ -3178,10 +3296,11 @@ static int cmd_capture_raw10(int argc, char **argv)
         pix_buf = (uint16_t *)malloc(pix_cnt * sizeof(uint16_t));
         if (!pix_buf) {
             rc = -ENOMEM;
+            outcome.file_write_rc = rc;
             diag.err_code = rc;
             if (as_json)
-                emit_raw10_json(false, mode_name, "out_of_memory", "pixel buffer OOM",
-                                &diag, stats, have_stats);
+                emit_raw10_json_outcome(false, mode_name, "out_of_memory", "pixel buffer OOM",
+                                        &diag, stats, have_stats, &outcome);
             fprintf(stderr, "error: out of memory\n");
             goto cleanup;
         }
@@ -3190,10 +3309,11 @@ static int cmd_capture_raw10(int argc, char **argv)
                                               diag.stride_bytes, pix_buf, pix_cnt,
                                               &sample_bits, &msb_shift, &align_ambig);
         if (rc != 0) {
+            outcome.file_write_rc = rc;
             diag.err_code = rc;
             if (as_json)
-                emit_raw10_json(false, mode_name, "unpack_failed", "RAW10 unpack failed",
-                                &diag, stats, have_stats);
+                emit_raw10_json_outcome(false, mode_name, "unpack_failed", "RAW10 unpack failed",
+                                        &diag, stats, have_stats, &outcome);
             fprintf(stderr, "error: RAW10 unpack failed: %s (%d)\n", strerror(-rc), rc);
             goto cleanup;
         }
@@ -3212,10 +3332,12 @@ static int cmd_capture_raw10(int argc, char **argv)
         if (out_raw16) {
             rc = xrisp_raw16_write_file(out_raw16, pix_buf, diag.width, diag.height, 0u);
             if (rc != 0) {
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_raw16_failed",
-                                    "write --out-raw16 failed", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_raw16_failed",
+                                            "write --out-raw16 failed", &diag, stats, have_stats,
+                                            &outcome);
                 fprintf(stderr, "error: write --out-raw16 failed: %s (%d)\n", strerror(-rc), rc);
                 goto cleanup;
             }
@@ -3223,10 +3345,12 @@ static int cmd_capture_raw10(int argc, char **argv)
         if (out_pgm) {
             rc = xrisp_pgm16_write_file(out_pgm, pix_buf, diag.width, diag.height, maxval);
             if (rc != 0) {
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_pgm_failed",
-                                    "write --out-pgm failed", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_pgm_failed",
+                                            "write --out-pgm failed", &diag, stats, have_stats,
+                                            &outcome);
                 fprintf(stderr, "error: write --out-pgm failed: %s (%d)\n", strerror(-rc), rc);
                 goto cleanup;
             }
@@ -3239,20 +3363,24 @@ static int cmd_capture_raw10(int argc, char **argv)
             uint32_t dng_wl = white_level_set ? white_level : (uint32_t)maxval;
             if (dng_wl > (uint32_t)maxval) {
                 rc = -EINVAL;
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_dng_failed",
-                                    "white-level exceeds sample maxval", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_dng_failed",
+                                            "white-level exceeds sample maxval", &diag, stats,
+                                            have_stats, &outcome);
                 fprintf(stderr, "error: --white-level %u exceeds maxval %u\n",
                         dng_wl, (unsigned)maxval);
                 goto cleanup;
             }
             if (dng_bl > dng_wl) {
                 rc = -EINVAL;
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_dng_failed",
-                                    "black-level exceeds sample white-level", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_dng_failed",
+                                            "black-level exceeds sample white-level", &diag, stats,
+                                            have_stats, &outcome);
                 fprintf(stderr, "error: --black-level %u exceeds white-level %u\n",
                         dng_bl, dng_wl);
                 goto cleanup;
@@ -3270,10 +3398,12 @@ static int cmd_capture_raw10(int argc, char **argv)
                            : ((sample_bits == 16u) ? "XRING-O1 RAW16" : "XRING-O1 RAW10");
             rc = xrisp_dng_write_file(out_dng, &dm, pix_buf, pix_cnt);
             if (rc != 0) {
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_dng_failed",
-                                    "write --out-dng failed", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_dng_failed",
+                                            "write --out-dng failed", &diag, stats, have_stats,
+                                            &outcome);
                 fprintf(stderr, "error: write --out-dng failed: %s (%d)\n", strerror(-rc), rc);
                 goto cleanup;
             }
@@ -3284,10 +3414,12 @@ static int cmd_capture_raw10(int argc, char **argv)
                                                        diag.bayer_order, maxval,
                                                        demosaic_scale, eff_shift);
             if (rc != 0) {
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_preview_pgm_failed",
-                                    "write --out-preview-pgm failed", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_preview_pgm_failed",
+                                            "write --out-preview-pgm failed", &diag, stats,
+                                            have_stats, &outcome);
                 fprintf(stderr, "error: write --out-preview-pgm failed: %s (%d)\n",
                         strerror(-rc), rc);
                 goto cleanup;
@@ -3299,10 +3431,12 @@ static int cmd_capture_raw10(int argc, char **argv)
                                                        diag.bayer_order, maxval,
                                                        demosaic_scale, eff_shift);
             if (rc != 0) {
+                outcome.file_write_rc = rc;
                 diag.err_code = rc;
                 if (as_json)
-                    emit_raw10_json(false, mode_name, "write_preview_ppm_failed",
-                                    "write --out-preview-ppm failed", &diag, stats, have_stats);
+                    emit_raw10_json_outcome(false, mode_name, "write_preview_ppm_failed",
+                                            "write --out-preview-ppm failed", &diag, stats,
+                                            have_stats, &outcome);
                 fprintf(stderr, "error: write --out-preview-ppm failed: %s (%d)\n",
                         strerror(-rc), rc);
                 goto cleanup;
@@ -3310,8 +3444,26 @@ static int cmd_capture_raw10(int argc, char **argv)
         }
     }
 
+    {
+        int eff_pd_rc = raw10_outcome_eff_pd_rc(&outcome);
+        if (eff_pd_rc != 0) {
+            diag.err_code = eff_pd_rc;
+            if (as_json) {
+                emit_raw10_json_outcome(false, mode_name, "hardware_powerdown_failed",
+                                        "RAW10 capture succeeded but hardware power-down teardown failed",
+                                        &diag, stats, have_stats, &outcome);
+            }
+            fprintf(stderr,
+                    "error: RAW10 capture succeeded (bytes=%zu) but hardware power-down teardown failed (sensor=%d isp=%d): %s (%d)\n",
+                    diag.raw_bytes_read, outcome.sensor_powerdown_rc, outcome.isp_powerdown_rc,
+                    strerror(-eff_pd_rc), eff_pd_rc);
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+
     if (as_json) {
-        emit_raw10_json(true, mode_name, NULL, NULL, &diag, stats, have_stats);
+        emit_raw10_json_outcome(true, mode_name, NULL, NULL, &diag, stats, have_stats, &outcome);
     } else {
         printf("CAPTURE-RAW10 OK mode=%s cam_id=%u smode=%d %ux%u fmt=%u px_stride=%u stride=%u "
                "bytes=%zu bayer=%s ae_link=%u pipe=%u done_pipe=%u partial=%u bits=%u shift=%u "
@@ -3335,9 +3487,16 @@ static int cmd_capture_raw10(int argc, char **argv)
 
 cleanup:
     if (sess) {
-        xrisp_cdi_destroy(sess);
+        int c_pd_rc = 0;
+        int c_td_rc = xrisp_cdi_destroy_ex(sess, &c_pd_rc);
         if (v4l2_path != NULL)
             g_atexit_active_sess = NULL;
+        if ((c_pd_rc != 0 || c_td_rc != 0) && exit_code == 0) {
+            int eff_pd = (c_pd_rc != 0) ? c_pd_rc : c_td_rc;
+            fprintf(stderr, "error: hardware power-down teardown failed during cleanup: %s (%d)\n",
+                    strerror(-eff_pd), eff_pd);
+            exit_code = 1;
+        }
     }
     if (int_installed)
         (void)sigaction(SIGINT, &old_int, NULL);
@@ -3981,7 +4140,11 @@ static int cmd_validate_dng(int argc, char **argv)
     return 0;
 }
 
-int main(int argc, char **argv)
+#ifdef XRISP_RAW_CTL_EMBED_TEST
+int xrisp_raw_ctl_main_entry(int argc, char **argv)
+#else
+static int xrisp_raw_ctl_main_entry(int argc, char **argv)
+#endif
 {
     if (argc < 2) {
         print_usage(stderr);
@@ -4016,3 +4179,10 @@ int main(int argc, char **argv)
     print_usage(stderr);
     return 2;
 }
+
+#ifndef XRISP_RAW_CTL_EMBED_TEST
+int main(int argc, char **argv)
+{
+    return xrisp_raw_ctl_main_entry(argc, argv);
+}
+#endif

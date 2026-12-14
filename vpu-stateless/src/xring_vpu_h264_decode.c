@@ -4894,8 +4894,10 @@ XRING_VPU_API int xring_vpu_h264_decode_idr_frame(const uint8_t *annexb,
     unpack_pp0_nv12((const uint8_t *)buf_pp0.cpu_va, &res.layout,
                     reg_img.out_width, reg_img.out_height, nv12);
 
-    (void)dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
-                             XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+    rc = dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
+                            XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+    if (rc != 0)
+        goto out;
 
     res.out_width = reg_img.out_width;
     res.out_height = reg_img.out_height;
@@ -5410,8 +5412,10 @@ XRING_VPU_API int xring_vpu_h264_decode_stream(const uint8_t *annexb,
         unpack_pp0_nv12((const uint8_t *)buf_pp0.cpu_va, &res->layout,
                         reg_img.out_width, reg_img.out_height,
                         nv12 + fi * res->layout.tight_nv12_bytes);
-        (void)dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
-                                 XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+        rc = dmabuf_ops.sync_fn(dmabuf_ops.user_ctx, dmabuf_handle, &buf_pp0,
+                                XRING_VPU_DMA_BUF_SYNC_END | XRING_VPU_DMA_BUF_SYNC_READ);
+        if (rc != 0)
+            goto out;
 
         /* Post-decode DPB marking (ONLY after hardware signals DEC_RDY_INT without error). */
         rc = xring_vpu_h264_dpb_mark_after_decode(

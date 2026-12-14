@@ -132,6 +132,33 @@ static int cmd_run(int argc, char **argv)
         }
     }
 
+    /* P1-24: When launching xring-timvx-aotc without an explicit worker --output, unify automatically. */
+    if (cfg.worker_bin_path && cfg.output_nbg_path) {
+        const char *wbase = strrchr(cfg.worker_bin_path, '/');
+        bool is_aotc;
+        bool has_worker_out = false;
+        uint32_t k;
+
+        wbase = wbase ? (wbase + 1) : cfg.worker_bin_path;
+        is_aotc = (strcmp(wbase, "xring-timvx-aotc") == 0 ||
+                   strncmp(wbase, "xring-timvx-aotc-", 17u) == 0);
+        for (k = 0u; k < extra_n; k++) {
+            if (strcmp(extra[k], "--output") == 0 || strcmp(extra[k], "-o") == 0 ||
+                strncmp(extra[k], "--output=", 9u) == 0) {
+                has_worker_out = true;
+                break;
+            }
+        }
+        if (is_aotc && !has_worker_out) {
+            if (extra_n + 2u > XRING_AOT_MAX_EXTRA_ARGS) {
+                fprintf(stderr, "ERROR: too many worker arguments to inject unified --output\n");
+                return 2;
+            }
+            extra[extra_n++] = "--output";
+            extra[extra_n++] = cfg.output_nbg_path;
+        }
+    }
+
     cfg.ro_lib_dir_count = ro_n;
     cfg.ro_lib_dirs = ro_n ? ro_dirs : NULL;
     cfg.extra_argc = extra_n;
@@ -141,17 +168,20 @@ static int cmd_run(int argc, char **argv)
 
     rc = xring_aot_launcher_run(&cfg, &res);
     if (rc != 0) {
-        fprintf(stderr, "LAUNCHER_FAIL rc=%d exit=%d sig=%d timeout=%d landlock=%d detail=%s\n",
+        fprintf(stderr, "LAUNCHER_FAIL rc=%d exit=%d sig=%d timeout=%d landlock=%d landlock_abi=%d cleanup_rc=%d detail=%s\n",
                 rc, res.exit_code, res.term_signal, res.timed_out ? 1 : 0,
-                res.landlock_enforced ? 1 : 0, res.error_detail);
+                res.landlock_enforced ? 1 : 0, res.landlock_abi_available ? 1 : 0,
+                res.cleanup_rc, res.error_detail);
         return 1;
     }
-    printf("LAUNCHER_OK bytes=%llu sha256=%s vpmn=%d sidecar=%d landlock=%d\n",
+    printf("LAUNCHER_OK bytes=%llu sha256=%s vpmn=%d sidecar=%d landlock=%d landlock_abi=%d fresh=%d\n",
            (unsigned long long)res.output_bytes,
            res.output_sha256,
            res.vpmn_valid ? 1 : 0,
            res.sidecar_written ? 1 : 0,
-           res.landlock_enforced ? 1 : 0);
+           res.landlock_enforced ? 1 : 0,
+           res.landlock_abi_available ? 1 : 0,
+           res.output_fresh ? 1 : 0);
     return 0;
 }
 

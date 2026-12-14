@@ -6,14 +6,103 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * P1-19 (B5): Process-static global active-device registry protects EVERY public
+ * entry from entry through final close/free without ever dereferencing dev->lock
+ * on a potentially freed device pointer.
+ */
+#define NNRT_MAX_LIVE_DEVICES 128u
+
 struct xring_npu_nnrt_device {
     struct xring_npu_session *sess;
-    pthread_mutex_t           lock;
-    uint32_t                  prepared_count;
 };
+
+struct nnrt_dev_reg_entry {
+    bool                          used;
+    uintptr_t                     dev_key;
+    struct xring_npu_nnrt_device *dev;
+    uint32_t                      prepared_count;
+    uint32_t                      active_ops;
+    bool                          closing;
+};
+
+static pthread_mutex_t g_nnrt_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_nnrt_reg_cond = PTHREAD_COND_INITIALIZER;
+static struct nnrt_dev_reg_entry g_nnrt_reg[NNRT_MAX_LIVE_DEVICES];
+
+/*
+ * Hidden (non-XRING_NPU_API) deterministic synchronization hook for P1-19 UAF
+ * interleaving regression tests; invisible in .so .dynsym and GC'd in production.
+ */
+typedef void (*xring_npu_nnrt_test_hook_fn)(void *ctx);
+static atomic_bool g_nnrt_has_prep_hook = false;
+static xring_npu_nnrt_test_hook_fn g_nnrt_prep_hook = NULL;
+static void *g_nnrt_prep_hook_ctx = NULL;
+
+void xring_npu_nnrt_test_set_prepare_entry_hook(xring_npu_nnrt_test_hook_fn fn, void *ctx);
+
+void xring_npu_nnrt_test_set_prepare_entry_hook(xring_npu_nnrt_test_hook_fn fn, void *ctx)
+{
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    g_nnrt_prep_hook = fn;
+    g_nnrt_prep_hook_ctx = ctx;
+    atomic_store_explicit(&g_nnrt_has_prep_hook, (fn != NULL), memory_order_release);
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
+}
+
+static struct nnrt_dev_reg_entry *nnrt_reg_find_locked(const struct xring_npu_nnrt_device *dev)
+{
+    uintptr_t key = (uintptr_t)dev;
+    uint32_t i;
+
+    if (key == 0u)
+        return NULL;
+    for (i = 0u; i < NNRT_MAX_LIVE_DEVICES; i++) {
+        if (g_nnrt_reg[i].used && g_nnrt_reg[i].dev_key == key)
+            return &g_nnrt_reg[i];
+    }
+    return NULL;
+}
+
+static int nnrt_dev_enter_op(struct xring_npu_nnrt_device *dev,
+                             struct xring_npu_session **out_sess)
+{
+    struct nnrt_dev_reg_entry *e;
+
+    if (!dev)
+        return -EINVAL;
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    e = nnrt_reg_find_locked(dev);
+    if (!e || e->closing || !e->dev->sess) {
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+        return -ENODEV;
+    }
+    e->active_ops++;
+    if (out_sess)
+        *out_sess = e->dev->sess;
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
+    return 0;
+}
+
+static void nnrt_dev_leave_op(struct xring_npu_nnrt_device *dev)
+{
+    struct nnrt_dev_reg_entry *e;
+
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    e = nnrt_reg_find_locked(dev);
+    if (e) {
+        if (e->active_ops > 0u)
+            e->active_ops--;
+        if (e->closing && e->active_ops == 0u && e->prepared_count == 0u)
+            pthread_cond_broadcast(&g_nnrt_reg_cond);
+    }
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
+}
 
 struct xring_npu_nnrt_prepared_model {
     struct xring_npu_nnrt_device      *dev;
@@ -130,13 +219,19 @@ XRING_NPU_API int xring_npu_nnrt_query_caps(struct xring_npu_nnrt_device *dev,
     out_caps->core_count = XRING_NPU_CORE_COUNT;
     out_caps->max_freq_hz = XRING_NPU_OPP4_HZ;
 
-    if (dev && dev->sess) {
-        struct xring_npu_device_info dinfo;
-        if (xring_npu_session_probe_info(dev->sess, &dinfo) == 0) {
-            if (dinfo.inflight_jobs >= XRING_NPU_MAX_JOBS)
-                out_caps->device_status = XRING_NPU_NNRT_STATUS_BUSY;
-            else
-                out_caps->device_status = XRING_NPU_NNRT_STATUS_AVAILABLE;
+    if (dev) {
+        struct xring_npu_session *sess = NULL;
+        if (nnrt_dev_enter_op(dev, &sess) == 0) {
+            struct xring_npu_device_info dinfo;
+            if (xring_npu_session_probe_info(sess, &dinfo) == 0) {
+                if (dinfo.inflight_jobs >= XRING_NPU_MAX_JOBS)
+                    out_caps->device_status = XRING_NPU_NNRT_STATUS_BUSY;
+                else
+                    out_caps->device_status = XRING_NPU_NNRT_STATUS_AVAILABLE;
+            } else {
+                out_caps->device_status = XRING_NPU_NNRT_STATUS_OFFLINE;
+            }
+            nnrt_dev_leave_op(dev);
         } else {
             out_caps->device_status = XRING_NPU_NNRT_STATUS_OFFLINE;
         }
@@ -170,6 +265,8 @@ XRING_NPU_API int xring_npu_nnrt_device_open(const struct xring_npu_session_cfg 
                                              struct xring_npu_nnrt_device **out_dev)
 {
     struct xring_npu_nnrt_device *dev;
+    struct nnrt_dev_reg_entry *slot = NULL;
+    uint32_t i;
     int rc;
 
     if (!out_dev)
@@ -180,18 +277,30 @@ XRING_NPU_API int xring_npu_nnrt_device_open(const struct xring_npu_session_cfg 
     if (!dev)
         return -ENOMEM;
 
-    rc = pthread_mutex_init(&dev->lock, NULL);
-    if (rc != 0) {
-        free(dev);
-        return -rc;
-    }
-
     rc = xring_npu_session_create(cfg, &dev->sess);
     if (rc != 0) {
-        pthread_mutex_destroy(&dev->lock);
         free(dev);
         return rc;
     }
+
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    for (i = 0u; i < NNRT_MAX_LIVE_DEVICES; i++) {
+        if (!g_nnrt_reg[i].used) {
+            slot = &g_nnrt_reg[i];
+            break;
+        }
+    }
+    if (!slot) {
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+        (void)xring_npu_session_destroy(dev->sess);
+        free(dev);
+        return -ENOSPC;
+    }
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    slot->dev_key = (uintptr_t)dev;
+    slot->dev = dev;
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
 
     *out_dev = dev;
     return 0;
@@ -199,21 +308,41 @@ XRING_NPU_API int xring_npu_nnrt_device_open(const struct xring_npu_session_cfg 
 
 XRING_NPU_API int xring_npu_nnrt_device_close(struct xring_npu_nnrt_device *dev)
 {
+    struct nnrt_dev_reg_entry *e;
+    struct xring_npu_session *sess;
     int rc;
 
     if (!dev)
         return -EINVAL;
 
-    pthread_mutex_lock(&dev->lock);
-    if (dev->prepared_count != 0u) {
-        pthread_mutex_unlock(&dev->lock);
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    e = nnrt_reg_find_locked(dev);
+    if (!e) {
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+        return -ENODEV;
+    }
+    if (e->closing) {
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+        return -EALREADY;
+    }
+    if (e->prepared_count != 0u) {
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
         return -EBUSY;
     }
-    pthread_mutex_unlock(&dev->lock);
+    /*
+     * P1-19 (B5): Atomically flip closing=true under process-static registry lock,
+     * drain all active_ops & prepared_count to 0, then unlink from registry BEFORE
+     * unlocking and destroying/freeing dev so late entrants see -ENODEV with 0 UAF.
+     */
+    e->closing = true;
+    while (e->active_ops > 0u || e->prepared_count > 0u)
+        pthread_cond_wait(&g_nnrt_reg_cond, &g_nnrt_reg_lock);
+    sess = e->dev->sess;
+    e->dev->sess = NULL;
+    memset(e, 0, sizeof(*e));
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
 
-    rc = xring_npu_session_destroy(dev->sess);
-    dev->sess = NULL;
-    pthread_mutex_destroy(&dev->lock);
+    rc = sess ? xring_npu_session_destroy(sess) : 0;
     free(dev);
     return rc;
 }
@@ -221,7 +350,17 @@ XRING_NPU_API int xring_npu_nnrt_device_close(struct xring_npu_nnrt_device *dev)
 XRING_NPU_API struct xring_npu_session *
 xring_npu_nnrt_device_session(struct xring_npu_nnrt_device *dev)
 {
-    return dev ? dev->sess : NULL;
+    struct nnrt_dev_reg_entry *e;
+    struct xring_npu_session *sess = NULL;
+
+    if (!dev)
+        return NULL;
+    pthread_mutex_lock(&g_nnrt_reg_lock);
+    e = nnrt_reg_find_locked(dev);
+    if (e && !e->closing)
+        sess = e->dev->sess;
+    pthread_mutex_unlock(&g_nnrt_reg_lock);
+    return sess;
 }
 
 XRING_NPU_API int xring_npu_nnrt_prepare_from_cache(
@@ -231,6 +370,7 @@ XRING_NPU_API int xring_npu_nnrt_prepare_from_cache(
     struct xring_npu_nnrt_prepared_model **out_model)
 {
     struct xring_npu_nnrt_prepared_model *m;
+    struct xring_npu_session *sess = NULL;
     struct xring_npu_nbg_parse_opts opts;
     int rc;
 
@@ -245,9 +385,26 @@ XRING_NPU_API int xring_npu_nnrt_prepare_from_cache(
             return -EINVAL;
     }
 
+    if (atomic_load_explicit(&g_nnrt_has_prep_hook, memory_order_acquire)) {
+        xring_npu_nnrt_test_hook_fn hfn = NULL;
+        void *hctx = NULL;
+        pthread_mutex_lock(&g_nnrt_reg_lock);
+        hfn = g_nnrt_prep_hook;
+        hctx = g_nnrt_prep_hook_ctx;
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+        if (hfn)
+            hfn(hctx);
+    }
+
+    rc = nnrt_dev_enter_op(dev, &sess);
+    if (rc != 0)
+        return rc;
+
     m = (struct xring_npu_nnrt_prepared_model *)calloc(1u, sizeof(*m));
-    if (!m)
+    if (!m) {
+        nnrt_dev_leave_op(dev);
         return -ENOMEM;
+    }
 
     if (cfg) {
         m->cfg = *cfg;
@@ -265,26 +422,43 @@ XRING_NPU_API int xring_npu_nnrt_prepare_from_cache(
     if (m->cfg.allow_any_hw_target)
         opts.flags |= XRING_NPU_NBG_F_ALLOW_ANY_TARGET;
 
-    rc = xring_npu_model_load(dev->sess, nbg_buf, nbg_len, &opts,
+    rc = xring_npu_model_load(sess, nbg_buf, nbg_len, &opts,
                               &m->model_handle, &m->info);
     if (rc != 0) {
         free(m);
+        nnrt_dev_leave_op(dev);
         return rc;
     }
 
     m->cache_copy = (uint8_t *)malloc(nbg_len);
     if (!m->cache_copy) {
-        (void)xring_npu_model_unload(dev->sess, m->model_handle);
+        (void)xring_npu_model_unload(sess, m->model_handle);
         free(m);
+        nnrt_dev_leave_op(dev);
         return -ENOMEM;
     }
     memcpy(m->cache_copy, nbg_buf, nbg_len);
     m->cache_len = nbg_len;
     m->dev = dev;
 
-    pthread_mutex_lock(&dev->lock);
-    dev->prepared_count++;
-    pthread_mutex_unlock(&dev->lock);
+    {
+        struct nnrt_dev_reg_entry *e;
+        pthread_mutex_lock(&g_nnrt_reg_lock);
+        e = nnrt_reg_find_locked(dev);
+        if (!e || e->closing) {
+            /* Concurrent close started mid-flight: roll back model before releasing drain barrier. */
+            pthread_mutex_unlock(&g_nnrt_reg_lock);
+            (void)xring_npu_model_unload(sess, m->model_handle);
+            free(m->cache_copy);
+            free(m);
+            nnrt_dev_leave_op(dev);
+            return -ENODEV;
+        }
+        e->prepared_count++;
+        if (e->active_ops > 0u)
+            e->active_ops--;
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+    }
 
     *out_model = m;
     return 0;
@@ -355,6 +529,8 @@ XRING_NPU_API int xring_npu_nnrt_run(
     uint32_t i;
     int rc;
 
+    if (out_job)
+        memset(out_job, 0, sizeof(*out_job));
     if (!model || !model->dev || !inputs || !outputs)
         return -EINVAL;
     if (num_inputs != model->info.input_count || num_outputs != model->info.output_count)
@@ -391,30 +567,63 @@ XRING_NPU_API int xring_npu_nnrt_run(
     req.inputs = in_b;
     req.outputs = out_b;
 
-    return xring_npu_job_run_sync(model->dev->sess, &req, out_job);
+    /*
+     * Delegates to xring_npu_job_run_sync(), which validates IOMMU permissions
+     * and W/W & R/W overlaps, then links the executable VPMN model and submits
+     * a real relocated NTD/VTD/PatchIO descriptor (or fails closed with -ENOTSUP
+     * for non-executable metadata containers or unsupported binding forms).
+     */
+    {
+        struct xring_npu_session *sess = NULL;
+        rc = nnrt_dev_enter_op(model->dev, &sess);
+        if (rc != 0)
+            return rc;
+        rc = xring_npu_job_run_sync(sess, &req, out_job);
+        nnrt_dev_leave_op(model->dev);
+        return rc;
+    }
 }
 
 XRING_NPU_API int xring_npu_nnrt_prepared_destroy(
     struct xring_npu_nnrt_prepared_model *model)
 {
     struct xring_npu_nnrt_device *dev;
+    struct xring_npu_session *sess = NULL;
     int rc;
 
     if (!model || !model->dev)
         return -EINVAL;
     dev = model->dev;
 
-    rc = xring_npu_model_unload(dev->sess, model->model_handle);
-    if (rc == -EBUSY)
-        return rc;
-    if (rc != 0 && rc != -ENOENT)
+    rc = nnrt_dev_enter_op(dev, &sess);
+    if (rc != 0)
         return rc;
 
+    rc = xring_npu_model_unload(sess, model->model_handle);
+    if (rc == -EBUSY) {
+        nnrt_dev_leave_op(dev);
+        return rc;
+    }
+    if (rc != 0 && rc != -ENOENT) {
+        nnrt_dev_leave_op(dev);
+        return rc;
+    }
+
     /* Also reclaim wrapper if underlying session handle was already unloaded (-ENOENT). */
-    pthread_mutex_lock(&dev->lock);
-    if (dev->prepared_count > 0u)
-        dev->prepared_count--;
-    pthread_mutex_unlock(&dev->lock);
+    {
+        struct nnrt_dev_reg_entry *e;
+        pthread_mutex_lock(&g_nnrt_reg_lock);
+        e = nnrt_reg_find_locked(dev);
+        if (e) {
+            if (e->prepared_count > 0u)
+                e->prepared_count--;
+            if (e->active_ops > 0u)
+                e->active_ops--;
+            if (e->closing && e->active_ops == 0u && e->prepared_count == 0u)
+                pthread_cond_broadcast(&g_nnrt_reg_cond);
+        }
+        pthread_mutex_unlock(&g_nnrt_reg_lock);
+    }
 
     free(model->cache_copy);
     model->cache_copy = NULL;

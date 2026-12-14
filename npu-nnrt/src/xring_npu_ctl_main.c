@@ -594,6 +594,228 @@ static int cmd_device_info(int argc, char **argv)
     return 0;
 }
 
+static void write_le32_ctl(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/*
+ * Synthesize a minimal executable VPMN v0x00010021 NBG in memory for run-mock
+ * and selftest so xring_npu_nnrt_run() / xring_npu_job_run_sync() exercise the
+ * real VIP9000 linker and NTD/VTD/PatchIO descriptor path.
+ */
+static int synth_exec_vpmn_nbg_ctl(const char *net_name,
+                                   uint32_t cores,
+                                   uint32_t vip_sram_size,
+                                   uint32_t n_in,
+                                   uint32_t n_out,
+                                   enum xring_npu_tensor_format fmt,
+                                   const uint32_t dims[4],
+                                   uint32_t dim_count,
+                                   uint8_t **out_buf,
+                                   size_t *out_len)
+{
+    uint32_t sec_cnt = 36u;
+    uint32_t hdr_sz = 0x178u + sec_cnt * 8u;
+    uint32_t io_sz = XRING_NPU_NBG_IO_ENTRY_BYTES;
+    uint32_t op_cnt = 4u; /* INIT, NN, SH, END */
+    uint32_t op_sz = op_cnt * 32u;
+    uint32_t sync_sz = (cores > 1u) ? (16u + (cores - 1u) * 32u) : 0u;
+    uint32_t nn_cmd_sz = 64u;
+    uint32_t sh_cmd_sz = 128u + sync_sz;
+    uint32_t state_tbl_sz = 16u;
+    uint32_t state_data_sz = nn_cmd_sz + sh_cmd_sz;
+    uint32_t nn_data_sz = 192u;
+    uint32_t sh_op_sz = 8u;
+    uint32_t sh_tbl_sz = 8u;
+    uint32_t sh_code_sz = 64u;
+    uint32_t nn_patches = 3u;
+    uint32_t sh_patches = 1u + n_in + n_out + ((cores > 1u) ? 2u : 0u);
+    uint32_t patch_sz = (nn_patches + sh_patches) * 40u;
+    uint32_t total;
+    uint8_t *buf;
+    uint32_t off = hdr_sz;
+    uint32_t op_off, p_off, s_nn_dat, s_sh_op, s_sh_code, s_st_dat, s_sh_tbl, s_st_tbl;
+    uint32_t pi = 0u;
+    uint32_t k, d;
+    size_t nlen;
+
+    if (!net_name || !dims || !out_buf || !out_len ||
+        cores == 0u || cores > XRING_NPU_CORE_COUNT ||
+        n_in == 0u || n_in > 8u || n_out == 0u || n_out > 8u ||
+        dim_count == 0u || dim_count > 4u)
+        return -EINVAL;
+
+    total = hdr_sz + (n_in + n_out) * io_sz + op_sz + nn_data_sz + sh_op_sz +
+            patch_sz + sh_code_sz + state_data_sz + sh_tbl_sz + state_tbl_sz;
+    buf = (uint8_t *)calloc(1u, total);
+    if (!buf)
+        return -ENOMEM;
+
+    write_le32_ctl(buf + 0x000u, XRING_NPU_NBG_MAGIC_LE);
+    write_le32_ctl(buf + 0x004u, XRING_NPU_NBG_VERSION_O1_33);
+    write_le32_ctl(buf + 0x008u, XRING_NPU_NBG_HW_TARGET_O1);
+    nlen = strnlen(net_name, XRING_NPU_NBG_NAME_LEN - 1u);
+    memcpy(buf + 0x00Cu, net_name, nlen);
+    write_le32_ctl(buf + 0x04Cu, 0u);
+    write_le32_ctl(buf + 0x050u, op_cnt);
+    write_le32_ctl(buf + 0x054u, n_in);
+    write_le32_ctl(buf + 0x058u, n_out);
+    write_le32_ctl(buf + 0x05Cu, 0x03F93027u);
+    write_le32_ctl(buf + 0x060u, 1u);
+    write_le32_ctl(buf + 0x064u, 0x00080200u | (cores & 0xFFu));
+    write_le32_ctl(buf + 0x15Cu, 0u);
+    write_le32_ctl(buf + 0x160u, 64u);
+    write_le32_ctl(buf + 0x174u, vip_sram_size);
+
+    /* sec[0]: INPUTS */
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_INPUTS * 8u, off);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_INPUTS * 8u + 4u, n_in * io_sz);
+    for (k = 0u; k < n_in; k++) {
+        uint8_t *io = buf + off;
+        write_le32_ctl(io + 0x00u, dim_count);
+        for (d = 0u; d < XRING_NPU_NBG_MAX_DIMS; d++)
+            write_le32_ctl(io + 0x04u + d * 4u, (d < dim_count) ? dims[d] : 1u);
+        write_le32_ctl(io + 0x1Cu, (uint32_t)fmt);
+        snprintf((char *)(io + 0x34u), XRING_NPU_NBG_NAME_LEN, "in_%u", k);
+        off += io_sz;
+    }
+
+    /* sec[1]: OUTPUTS */
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_OUTPUTS * 8u, off);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_OUTPUTS * 8u + 4u, n_out * io_sz);
+    for (k = 0u; k < n_out; k++) {
+        uint8_t *io = buf + off;
+        write_le32_ctl(io + 0x00u, dim_count);
+        for (d = 0u; d < XRING_NPU_NBG_MAX_DIMS; d++)
+            write_le32_ctl(io + 0x04u + d * 4u, (d < dim_count) ? dims[d] : 1u);
+        write_le32_ctl(io + 0x1Cu, (uint32_t)fmt);
+        snprintf((char *)(io + 0x34u), XRING_NPU_NBG_NAME_LEN, "out_%u", k);
+        off += io_sz;
+    }
+
+    /* sec[3]: OPERATIONS */
+    op_off = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_OPERATIONS * 8u, op_off);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_OPERATIONS * 8u + 4u, op_sz);
+    off += op_sz;
+
+    /* sec[6]: NN_OP_DATA */
+    s_nn_dat = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_NN_OP_DATA * 8u, s_nn_dat);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_NN_OP_DATA * 8u + 4u, nn_data_sz);
+    write_le32_ctl(buf + s_nn_dat + 0x18u, 0x44000000u);
+    write_le32_ctl(buf + s_nn_dat + 0x1Cu, 0x88000000u);
+    off += nn_data_sz;
+
+    /* sec[8]: SH_OP_DATA */
+    s_sh_op = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_OP_DATA * 8u, s_sh_op);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_OP_DATA * 8u + 4u, sh_op_sz);
+    off += sh_op_sz;
+
+    /* sec[9]: PATCH_DATA_TABLE */
+    p_off = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_PATCH_DATA_TABLE * 8u, p_off);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_PATCH_DATA_TABLE * 8u + 4u, patch_sz);
+    off += patch_sz;
+
+    /* sec[18]: SH_INSTR_DATA */
+    s_sh_code = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_INSTR_DATA * 8u, s_sh_code);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_INSTR_DATA * 8u + 4u, sh_code_sz);
+    memset(buf + s_sh_code, 0x2Au, sh_code_sz);
+    off += sh_code_sz;
+
+    /* sec[20]: DYNA_STATES_DATA */
+    s_st_dat = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_DYNA_STATES_DATA * 8u, s_st_dat);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_DYNA_STATES_DATA * 8u + 4u, state_data_sz);
+    write_le32_ctl(buf + s_st_dat + 0x00u, 0x08010E00u);
+    write_le32_ctl(buf + s_st_dat + 0x0Cu, 0x00000005u);
+    write_le32_ctl(buf + s_st_dat + nn_cmd_sz + 0x00u, 0x08010E04u);
+    if (cores > 1u) {
+        uint32_t cids[XRING_NPU_VIP_MAX_CORES] = { 0u, 1u, 2u, 3u, 4u, 5u, 0u, 0u };
+        uint32_t built_sz = 0u;
+        if (xring_npu_vip_build_multivip_sync(cids, cores,
+                                              buf + s_st_dat + nn_cmd_sz + 128u,
+                                              sync_sz, &built_sz) != 0 || built_sz != sync_sz) {
+            free(buf);
+            return -EINVAL;
+        }
+    }
+    off += state_data_sz;
+
+    /* sec[24]: SH_INSTR_TABLE */
+    s_sh_tbl = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_INSTR_TABLE * 8u, s_sh_tbl);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_SH_INSTR_TABLE * 8u + 4u, sh_tbl_sz);
+    write_le32_ctl(buf + s_sh_tbl + 0u, 0u);
+    write_le32_ctl(buf + s_sh_tbl + 4u, sh_code_sz);
+    off += sh_tbl_sz;
+
+    /* sec[26]: STATES_TABLE */
+    s_st_tbl = off;
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_STATES_TABLE * 8u, s_st_tbl);
+    write_le32_ctl(buf + 0x178u + XRING_NPU_NBG_SEC_STATES_TABLE * 8u + 4u, state_tbl_sz);
+    write_le32_ctl(buf + s_st_tbl + 0u, 0u);
+    write_le32_ctl(buf + s_st_tbl + 4u, nn_cmd_sz);
+    write_le32_ctl(buf + s_st_tbl + 8u, nn_cmd_sz);
+    write_le32_ctl(buf + s_st_tbl + 12u, sh_cmd_sz);
+    off += state_tbl_sz;
+
+    if (off != total) {
+        free(buf);
+        return -EINVAL;
+    }
+
+#define CTL_EMIT_PATCH(dt, doff, st, idx, soff, xfm) do { \
+    uint8_t *pp = buf + p_off + pi * 40u; \
+    write_le32_ctl(pp + 0x00u, (dt)); \
+    write_le32_ctl(pp + 0x04u, (doff)); \
+    write_le32_ctl(pp + 0x08u, (st)); \
+    write_le32_ctl(pp + 0x0Cu, (idx)); \
+    write_le32_ctl(pp + 0x10u, (soff)); \
+    write_le32_ctl(pp + 0x14u, (xfm)); \
+    pi++; \
+} while (0)
+
+    CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 0x0Cu, XRING_NPU_VIP_SRC_CMD_OR_SH, 0u, 0u, 1u);
+    CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_NN_CMD,   0x18u, XRING_NPU_VIP_SRC_INPUT,     0u, 0u, 1u);
+    CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_NN_CMD,   0x1Cu, XRING_NPU_VIP_SRC_OUTPUT,    0u, 0u, 1u);
+
+    CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 0x10u, XRING_NPU_VIP_SRC_CMD_OR_SH, 0u, 0u, 0u);
+    for (k = 0u; k < n_in; k++)
+        CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 0x18u + k * 4u,
+                       XRING_NPU_VIP_SRC_INPUT, k, 0u, 0u);
+    for (k = 0u; k < n_out; k++)
+        CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 0x18u + (n_in + k) * 4u,
+                       XRING_NPU_VIP_SRC_OUTPUT, k, 0u, 0u);
+    if (cores > 1u) {
+        CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 0x00u, XRING_NPU_VIP_SRC_CHIP_SELECT, 0u, 0x08010E00u, 0u);
+        CTL_EMIT_PATCH(XRING_NPU_VIP_DEST_MAIN_CMD, 128u,  XRING_NPU_VIP_SRC_MULTIVIP_SYNC, 0u, sync_sz, 0u);
+    }
+#undef CTL_EMIT_PATCH
+
+    write_le32_ctl(buf + op_off + 0u * 32u + 0x00u, XRING_NPU_VIP_OP_INIT);
+    write_le32_ctl(buf + op_off + 1u * 32u + 0x00u, XRING_NPU_VIP_OP_NN);
+    write_le32_ctl(buf + op_off + 1u * 32u + 0x0Cu, 0u);
+    write_le32_ctl(buf + op_off + 1u * 32u + 0x10u, 0u);
+    write_le32_ctl(buf + op_off + 1u * 32u + 0x14u, nn_patches);
+    write_le32_ctl(buf + op_off + 2u * 32u + 0x00u, XRING_NPU_VIP_OP_SH);
+    write_le32_ctl(buf + op_off + 2u * 32u + 0x0Cu, 1u);
+    write_le32_ctl(buf + op_off + 2u * 32u + 0x10u, nn_patches);
+    write_le32_ctl(buf + op_off + 2u * 32u + 0x14u, sh_patches);
+    write_le32_ctl(buf + op_off + 3u * 32u + 0x00u, XRING_NPU_VIP_OP_END);
+
+    *out_buf = buf;
+    *out_len = total;
+    return 0;
+}
+
 static int cmd_run_mock(int argc, char **argv)
 {
     const char *nbg_path = NULL;
@@ -613,6 +835,8 @@ static int cmd_run_mock(int argc, char **argv)
     struct xring_npu_nnrt_prepared_model *model = NULL;
     struct xring_npu_nnrt_model_config mcfg;
     struct xring_npu_nbg_info minfo;
+    struct xring_npu_dmabuf in_dbs[XRING_NPU_NBG_MAX_TENSORS];
+    struct xring_npu_dmabuf out_dbs[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info in_bufs[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info out_bufs[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_nnrt_io_tensor in_t[XRING_NPU_NBG_MAX_TENSORS];
@@ -656,38 +880,10 @@ static int cmd_run_mock(int argc, char **argv)
             return 1;
         }
     } else {
-        struct xring_npu_nbg_synth_tensor st_in[8];
-        struct xring_npu_nbg_synth_tensor st_out[8];
-        struct xring_npu_nbg_synth_spec spec;
-        memset(st_in, 0, sizeof(st_in));
-        memset(st_out, 0, sizeof(st_out));
-        for (k = 0u; k < n_in; k++) {
-            st_in[k].dim_count = 4u;
-            st_in[k].dims[0] = 1u; st_in[k].dims[1] = 4u;
-            st_in[k].dims[2] = 16u; st_in[k].dims[3] = 16u;
-            st_in[k].format = XRING_NPU_FMT_UINT8;
-            st_in[k].quant_format = XRING_NPU_QUANT_AFFINE_ASYM;
-            st_in[k].scale_f32_bits = 0x3B808081u;
-        }
-        for (k = 0u; k < n_out; k++) {
-            st_out[k].dim_count = 4u;
-            st_out[k].dims[0] = 1u; st_out[k].dims[1] = 4u;
-            st_out[k].dims[2] = 16u; st_out[k].dims[3] = 16u;
-            st_out[k].format = XRING_NPU_FMT_UINT8;
-            st_out[k].quant_format = XRING_NPU_QUANT_AFFINE_ASYM;
-            st_out[k].scale_f32_bits = 0x3B808081u;
-        }
-        memset(&spec, 0, sizeof(spec));
-        spec.network_name = "mock_e2e_net";
-        spec.core_count = cores;
-        spec.vip_sram_size = 131072u;
-        spec.pool_size = 65536u;
-        spec.input_count = n_in;
-        spec.output_count = n_out;
-        spec.inputs = st_in;
-        spec.outputs = st_out;
-        spec.embed_xcrc = true;
-        rc = xring_npu_nbg_synth(&spec, &nbg_buf, &nbg_len);
+        static const uint32_t kMockDims[4] = { 1u, 4u, 16u, 16u };
+        rc = synth_exec_vpmn_nbg_ctl("mock_e2e_net", cores, 131072u,
+                                     n_in, n_out, XRING_NPU_FMT_UINT8,
+                                     kMockDims, 4u, &nbg_buf, &nbg_len);
         if (rc != 0)
             return 1;
     }
@@ -714,7 +910,7 @@ static int cmd_run_mock(int argc, char **argv)
     mcfg.enable_float16 = true;
     mcfg.mode = perf_level_to_nnrt_mode(perf);
     mcfg.priority = XRING_NPU_NNRT_PRIO_HIGH;
-    mcfg.require_nbg_integrity = (nbg_path == NULL);
+    mcfg.require_nbg_integrity = false;
 
     rc = xring_npu_nnrt_prepare_from_cache(dev, nbg_buf, nbg_len, &mcfg, &model);
     xring_npu_free(nbg_buf);
@@ -728,6 +924,12 @@ static int cmd_run_mock(int argc, char **argv)
 
     (void)xring_npu_nnrt_prepared_info(model, &minfo);
     sess = xring_npu_nnrt_device_session(dev);
+    memset(in_dbs, 0, sizeof(in_dbs));
+    memset(out_dbs, 0, sizeof(out_dbs));
+    for (k = 0u; k < XRING_NPU_NBG_MAX_TENSORS; k++) {
+        in_dbs[k].fd = -1;
+        out_dbs[k].fd = -1;
+    }
     memset(in_bufs, 0, sizeof(in_bufs));
     memset(out_bufs, 0, sizeof(out_bufs));
     memset(in_t, 0, sizeof(in_t));
@@ -741,10 +943,19 @@ static int cmd_run_mock(int argc, char **argv)
             goto cleanup;
         }
         sz = (uint32_t)sz64;
-        rc = xring_npu_buf_map_dmabuf(sess, (int32_t)(1000u + k), sz,
+        rc = xring_npu_dmabuf_alloc(sess, sz, &in_dbs[k]);
+        if (rc != 0) goto cleanup;
+        rc = xring_npu_buf_map_dmabuf(sess, in_dbs[k].fd, in_dbs[k].size,
                                       XRING_NPU_MAP_FLAG_ALL,
                                       XRING_NPU_IOMMU_PROT_DEFAULT,
                                       true, &in_bufs[k]);
+        if (rc != 0) goto cleanup;
+        rc = xring_npu_dmabuf_sync(sess, in_dbs[k].fd,
+                                   XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        if (rc != 0) goto cleanup;
+        memset(in_dbs[k].cpu_ptr, (int)(0x11u + k), (size_t)minfo.inputs[k].byte_size);
+        rc = xring_npu_dmabuf_sync(sess, in_dbs[k].fd,
+                                   XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
         if (rc != 0) goto cleanup;
         in_t[k].data_type = xring_npu_format_to_nnrt_dtype(minfo.inputs[k].format);
         in_t[k].layout = XRING_NPU_NNRT_LAYOUT_NCHW;
@@ -762,7 +973,9 @@ static int cmd_run_mock(int argc, char **argv)
             goto cleanup;
         }
         sz = (uint32_t)sz64;
-        rc = xring_npu_buf_map_dmabuf(sess, (int32_t)(2000u + k), sz,
+        rc = xring_npu_dmabuf_alloc(sess, sz, &out_dbs[k]);
+        if (rc != 0) goto cleanup;
+        rc = xring_npu_buf_map_dmabuf(sess, out_dbs[k].fd, out_dbs[k].size,
                                       XRING_NPU_MAP_FLAG_ALL,
                                       XRING_NPU_IOMMU_PROT_DEFAULT,
                                       true, &out_bufs[k]);
@@ -828,10 +1041,14 @@ cleanup:
     for (k = 0u; k < minfo.input_count; k++) {
         if (in_bufs[k].handle != 0u)
             (void)xring_npu_buf_unmap(sess, in_bufs[k].handle);
+        if (in_dbs[k].fd >= 0)
+            (void)xring_npu_dmabuf_free(sess, &in_dbs[k]);
     }
     for (k = 0u; k < minfo.output_count; k++) {
         if (out_bufs[k].handle != 0u)
             (void)xring_npu_buf_unmap(sess, out_bufs[k].handle);
+        if (out_dbs[k].fd >= 0)
+            (void)xring_npu_dmabuf_free(sess, &out_dbs[k]);
     }
     (void)xring_npu_nnrt_prepared_destroy(model);
     xring_npu_mock_dev_advance_ms(&mock, 1000u);
@@ -1680,56 +1897,140 @@ static int cmd_selftest(int argc, char **argv)
     nbg[nbg_len - 1u] ^= 0x01u;
     checks++;
 
-    /* 3. Mock runtime zero-copy run + R/W overlap rejection + idle release. */
-    if (xring_npu_mock_dev_init(&mock) != 0) { xring_npu_free(nbg); return 1; }
-    xring_npu_mock_dev_ops(&mock, &mops);
-    memset(&scfg, 0, sizeof(scfg));
-    scfg.ops = &mops;
-    if (xring_npu_session_create(&scfg, &sess) != 0) {
-        xring_npu_mock_dev_destroy(&mock); xring_npu_free(nbg); return 1;
+    /* 3. Mock runtime zero-copy real linked NTD run + non-exec -ENOTSUP + overlap + idle release. */
+    {
+        struct xring_npu_dmabuf dbi = { -1, 0u, NULL };
+        struct xring_npu_dmabuf dbo = { -1, 0u, NULL };
+        uint8_t *exec_nbg = NULL;
+        size_t exec_nbg_len = 0u;
+        uint32_t mh_stub = 0u;
+        static const uint32_t kSelfDims[4] = { 1u, 2u, 8u, 8u };
+
+        if (xring_npu_mock_dev_init(&mock) != 0) { xring_npu_free(nbg); return 1; }
+        xring_npu_mock_dev_ops(&mock, &mops);
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.ops = &mops;
+        if (xring_npu_session_create(&scfg, &sess) != 0) {
+            xring_npu_mock_dev_destroy(&mock); xring_npu_free(nbg); return 1;
+        }
+        /* Non-executable metadata NBG MUST fail closed with -ENOTSUP on run_sync */
+        if (xring_npu_model_load(sess, nbg, nbg_len, &opts, &mh_stub, NULL) != 0) {
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock);
+            xring_npu_free(nbg); return 1;
+        }
+        xring_npu_free(nbg);
+
+        memset(&bi, 0, sizeof(bi));
+        memset(&bo, 0, sizeof(bo));
+        if (xring_npu_dmabuf_alloc(sess, 4096u, &dbi) != 0 ||
+            xring_npu_dmabuf_alloc(sess, 4096u, &dbo) != 0 ||
+            xring_npu_buf_map_dmabuf(sess, dbi.fd, dbi.size, XRING_NPU_MAP_FLAG_ALL,
+                                     XRING_NPU_IOMMU_PROT_DEFAULT, false, &bi) != 0 ||
+            xring_npu_buf_map_dmabuf(sess, dbo.fd, dbo.size, XRING_NPU_MAP_FLAG_ALL,
+                                     XRING_NPU_IOMMU_PROT_DEFAULT, false, &bo) != 0) {
+            if (bi.handle != 0u) (void)xring_npu_buf_unmap(sess, bi.handle);
+            if (bo.handle != 0u) (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        if (xring_npu_dmabuf_sync(sess, dbi.fd,
+                                  XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE) != 0) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        memset(dbi.cpu_ptr, 0x5A, 128u);
+        if (xring_npu_dmabuf_sync(sess, dbi.fd,
+                                  XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE) != 0) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+
+        /* Non-executable metadata NBG rejected -ENOTSUP with zero SUBMIT_TASK */
+        bind_in.buf_handle = bi.handle; bind_in.offset = 0u; bind_in.length = 128u;
+        bind_out.buf_handle = bo.handle; bind_out.offset = 0u; bind_out.length = 128u;
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.model_handle = mh_stub; sreq.perf_level = XRING_NPU_PERF_MAX;
+        sreq.num_inputs = 1u; sreq.num_outputs = 1u;
+        sreq.inputs = &bind_in; sreq.outputs = &bind_out;
+        if (xring_npu_job_run_sync(sess, &sreq, &jinfo) != -ENOTSUP ||
+            mock.submit_task_count != 0u ||
+            xring_npu_model_unload(sess, mh_stub) != 0) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        checks++;
+
+        if (synth_exec_vpmn_nbg_ctl("selftest_exec", 2u, 131072u, 1u, 1u,
+                                    XRING_NPU_FMT_INT8, kSelfDims, 4u,
+                                    &exec_nbg, &exec_nbg_len) != 0) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        if (xring_npu_model_load(sess, exec_nbg, exec_nbg_len, NULL, &mh, NULL) != 0) {
+            xring_npu_free(exec_nbg);
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        xring_npu_free(exec_nbg);
+
+        /* Overlap rejection on executable model */
+        sreq.model_handle = mh;
+        bind_out.buf_handle = bi.handle; bind_out.offset = 64u;
+        if (xring_npu_job_run_sync(sess, &sreq, &jinfo) != -EADDRINUSE) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        checks++;
+
+        /* Real linked NTD/VTD/PatchIO execution */
+        bind_out.buf_handle = bo.handle; bind_out.offset = 0u;
+        if (xring_npu_job_run_sync(sess, &sreq, &jinfo) != 0 ||
+            jinfo.voted_freq_hz != XRING_NPU_OPP4_HZ ||
+            jinfo.stream_id == 0u || jinfo.task_id == 0u ||
+            jinfo.fw_status != 0 || jinfo.hw_time_us == 0u) {
+            (void)xring_npu_buf_unmap(sess, bi.handle);
+            (void)xring_npu_buf_unmap(sess, bo.handle);
+            (void)xring_npu_dmabuf_free(sess, &dbi);
+            (void)xring_npu_dmabuf_free(sess, &dbo);
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        checks++;
+
+        if (xring_npu_buf_unmap(sess, bi.handle) != 0 ||
+            xring_npu_buf_unmap(sess, bo.handle) != 0 ||
+            xring_npu_dmabuf_free(sess, &dbi) != 0 ||
+            xring_npu_dmabuf_free(sess, &dbo) != 0 ||
+            xring_npu_model_unload(sess, mh) != 0) {
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        xring_npu_mock_dev_advance_ms(&mock, 1000u);
+        if (xring_npu_session_release_idle(sess, false, &released) != 0 ||
+            !released || mock.open_fd_count != 0u || mock.voted_min_hz != 0u) {
+            (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
+        }
+        checks++;
+        (void)xring_npu_session_destroy(sess);
+        xring_npu_mock_dev_destroy(&mock);
     }
-    if (xring_npu_model_load(sess, nbg, nbg_len, &opts, &mh, NULL) != 0) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock);
-        xring_npu_free(nbg); return 1;
-    }
-    xring_npu_free(nbg);
-    if (xring_npu_buf_map_dmabuf(sess, 10, 4096u, XRING_NPU_MAP_FLAG_ALL,
-                                 XRING_NPU_IOMMU_PROT_DEFAULT, false, &bi) != 0 ||
-        xring_npu_buf_map_dmabuf(sess, 11, 4096u, XRING_NPU_MAP_FLAG_ALL,
-                                 XRING_NPU_IOMMU_PROT_DEFAULT, false, &bo) != 0) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
-    }
-    bind_in.buf_handle = bi.handle; bind_in.offset = 0u; bind_in.length = 128u;
-    bind_out.buf_handle = bi.handle; bind_out.offset = 64u; bind_out.length = 128u;
-    memset(&sreq, 0, sizeof(sreq));
-    sreq.model_handle = mh; sreq.perf_level = XRING_NPU_PERF_MAX;
-    sreq.num_inputs = 1u; sreq.num_outputs = 1u;
-    sreq.inputs = &bind_in; sreq.outputs = &bind_out;
-    if (xring_npu_job_run_sync(sess, &sreq, &jinfo) != -EADDRINUSE) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
-    }
-    checks++;
-    bind_out.buf_handle = bo.handle; bind_out.offset = 0u;
-    if (xring_npu_job_run_sync(sess, &sreq, &jinfo) != 0 ||
-        jinfo.voted_freq_hz != XRING_NPU_OPP4_HZ ||
-        jinfo.stream_id == 0u || jinfo.task_id == 0u ||
-        jinfo.fw_status != 0 || jinfo.hw_time_us == 0u) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
-    }
-    checks++;
-    if (xring_npu_buf_unmap(sess, bi.handle) != 0 ||
-        xring_npu_buf_unmap(sess, bo.handle) != 0 ||
-        xring_npu_model_unload(sess, mh) != 0) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
-    }
-    xring_npu_mock_dev_advance_ms(&mock, 1000u);
-    if (xring_npu_session_release_idle(sess, false, &released) != 0 ||
-        !released || mock.open_fd_count != 0u || mock.voted_min_hz != 0u) {
-        (void)xring_npu_session_destroy(sess); xring_npu_mock_dev_destroy(&mock); return 1;
-    }
-    checks++;
-    (void)xring_npu_session_destroy(sess);
-    xring_npu_mock_dev_destroy(&mock);
 
     /* 4. Sandbox contract allow + deny check. */
     memset(&pol, 0, sizeof(pol));

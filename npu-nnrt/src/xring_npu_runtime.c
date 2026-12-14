@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,115 @@
 #endif
 
 static atomic_uint g_npu_tmp_seq = 0u;
+static atomic_uint_fast64_t g_npu_session_seq = 0u;
+
+/* P1-21 (B6): Global 16-bit live session handle_tag bitmap (tags 1..65535; bit 0 unused). */
+#define NPU_HANDLE_TAG_MAX    65535u
+#define NPU_HANDLE_TAG_WORDS  1024u
+
+static pthread_mutex_t g_npu_tag_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_npu_tag_bitmap[NPU_HANDLE_TAG_WORDS];
+static uint64_t g_npu_tag_test_reserved[NPU_HANDLE_TAG_WORDS];
+static uint32_t g_npu_tag_cursor = 0u;
+static uint32_t g_npu_tag_in_use = 0u;
+
+static int npu_alloc_handle_tag(uint16_t *out_tag)
+{
+    uint32_t step;
+
+    if (!out_tag)
+        return -EINVAL;
+    *out_tag = 0u;
+
+    pthread_mutex_lock(&g_npu_tag_lock);
+    if (g_npu_tag_in_use >= NPU_HANDLE_TAG_MAX) {
+        pthread_mutex_unlock(&g_npu_tag_lock);
+        return -ENOSPC;
+    }
+    for (step = 0u; step < NPU_HANDLE_TAG_MAX; step++) {
+        uint32_t cand = (g_npu_tag_cursor % NPU_HANDLE_TAG_MAX) + 1u;
+        uint32_t word = cand >> 6;
+        uint64_t mask = UINT64_C(1) << (cand & 63u);
+        g_npu_tag_cursor = cand;
+        if ((g_npu_tag_bitmap[word] & mask) == 0u) {
+            g_npu_tag_bitmap[word] |= mask;
+            g_npu_tag_in_use++;
+            *out_tag = (uint16_t)cand;
+            pthread_mutex_unlock(&g_npu_tag_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_npu_tag_lock);
+    return -ENOSPC;
+}
+
+static void npu_release_handle_tag(uint16_t tag)
+{
+    uint32_t word;
+    uint64_t mask;
+
+    if (tag == 0u)
+        return;
+    word = (uint32_t)tag >> 6;
+    mask = UINT64_C(1) << ((uint32_t)tag & 63u);
+    pthread_mutex_lock(&g_npu_tag_lock);
+    if ((g_npu_tag_bitmap[word] & mask) != 0u) {
+        g_npu_tag_bitmap[word] &= ~mask;
+        if (g_npu_tag_in_use > 0u)
+            g_npu_tag_in_use--;
+    }
+    pthread_mutex_unlock(&g_npu_tag_lock);
+}
+
+/*
+ * Hidden (non-XRING_NPU_API) unit-test helper for P1-21 exhaustion testing:
+ * omitted from shared-library .dynsym and stripped by --gc-sections in production builds.
+ */
+int xring_npu_test_tag_pool_fill_except(uint32_t leave_free);
+void xring_npu_test_tag_pool_restore(void);
+
+int xring_npu_test_tag_pool_fill_except(uint32_t leave_free)
+{
+    uint32_t cand;
+    uint32_t kept = 0u;
+
+    pthread_mutex_lock(&g_npu_tag_lock);
+    for (cand = 1u; cand <= NPU_HANDLE_TAG_MAX; cand++) {
+        uint32_t word = cand >> 6;
+        uint64_t mask = UINT64_C(1) << (cand & 63u);
+        if ((g_npu_tag_bitmap[word] & mask) != 0u)
+            continue;
+        if (kept < leave_free) {
+            kept++;
+            continue;
+        }
+        g_npu_tag_bitmap[word] |= mask;
+        g_npu_tag_test_reserved[word] |= mask;
+        g_npu_tag_in_use++;
+    }
+    pthread_mutex_unlock(&g_npu_tag_lock);
+    return (int)kept;
+}
+
+void xring_npu_test_tag_pool_restore(void)
+{
+    uint32_t cand;
+
+    pthread_mutex_lock(&g_npu_tag_lock);
+    for (cand = 1u; cand <= NPU_HANDLE_TAG_MAX; cand++) {
+        uint32_t word = cand >> 6;
+        uint64_t mask = UINT64_C(1) << (cand & 63u);
+        if ((g_npu_tag_test_reserved[word] & mask) != 0u) {
+            g_npu_tag_test_reserved[word] &= ~mask;
+            if ((g_npu_tag_bitmap[word] & mask) != 0u) {
+                g_npu_tag_bitmap[word] &= ~mask;
+                if (g_npu_tag_in_use > 0u)
+                    g_npu_tag_in_use--;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_npu_tag_lock);
+}
 
 static const uint32_t kOppTableHz[XRING_NPU_OPP_COUNT] = {
     XRING_NPU_OPP0_HZ,
@@ -70,6 +180,14 @@ static const uint32_t kVipSramCores[XRING_NPU_CORE_COUNT] = {
 
 struct npu_buf_slot {
     bool                      active;
+    bool                      quarantined;
+    int32_t                   unmap_err;
+    bool                      has_backing_id;
+    uint64_t                  backing_dev;
+    uint64_t                  backing_ino;
+    bool                      owns_quarantined_db;
+    struct xring_npu_dmabuf   quarantined_db;
+    int32_t                   quarantined_dup_fd;
     struct xring_npu_buf_info info;
 };
 
@@ -77,11 +195,20 @@ struct npu_model_slot {
     bool                      active;
     uint32_t                  handle;
     uint32_t                  inflight_refs;
+    uint32_t                  parse_flags;
+    uint8_t                  *nbg_copy;
+    size_t                    nbg_len;
     struct xring_npu_nbg_info info;
 };
 
 struct npu_job_slot {
     bool                            active;
+    enum xring_npu_cancel_state     cancel_state;
+    int32_t                         cancel_err;
+    bool                            hw_submitted;
+    bool                            hw_cancel_busy;
+    uint32_t                        hw_stream_id;
+    uint32_t                        hw_task_id;
     struct xring_npu_job_info       info;
     enum xring_npu_perf_level       perf_level;
     uint32_t                        priority;
@@ -91,6 +218,13 @@ struct npu_job_slot {
 
 struct xring_npu_session {
     pthread_mutex_t          lock;
+    pthread_mutex_t          ctrl_io_lock;
+    pthread_cond_t           hw_drain_cond;
+    uint64_t                 session_id;
+    uint16_t                 handle_tag;
+    bool                     closing;
+    uint32_t                 active_hw_ops;
+    atomic_uint              rpmsg_read_timeout_ms;
     struct xring_npu_dev_ops ops;
     bool                     is_custom_ops;
     char                     dev_root[XRING_NPU_PATH_MAX];
@@ -109,8 +243,11 @@ struct xring_npu_session {
     bool                     powered_on;
     bool                     wakelock_held;
     uint32_t                 voted_freq_hz;
-    uint32_t                 rpmsg_retry_count;
+    atomic_uint              rpmsg_retry_count;
     uint32_t                 kernel_if_memmap_shadow;
+    bool                     tainted;
+    int32_t                  taint_err;
+    uint32_t                 quarantined_buffers;
 
     uint32_t                 vip_sram_used_bytes;
     uint32_t                 ocm_used_bytes;
@@ -119,11 +256,13 @@ struct xring_npu_session {
     uint32_t                 active_models;
     uint32_t                 inflight_jobs;
     uint32_t                 next_handle;
-    uint32_t                 next_msg_id;
+    atomic_uint              next_msg_id;
     uint64_t                 idle_since_ms;
     uint64_t                 jobs_completed;
     uint64_t                 jobs_cancelled;
     uint64_t                 jobs_rejected_overlap;
+    uint64_t                 sync_rollback_errors;
+    int32_t                  last_sync_rollback_err;
 
     struct npu_buf_slot      bufs[XRING_NPU_MAX_BUF_SLOTS];
     struct npu_model_slot    models[XRING_NPU_MAX_MODELS];
@@ -976,39 +1115,102 @@ static int posix_ioctl_chr(void *ctx, int fd, uint32_t req, void *arg)
     return (rc < 0) ? -errno : rc;
 }
 
-static int64_t posix_read_chr(void *ctx, int fd, void *buf, size_t len)
+static uint64_t monotonic_now_ns(void)
 {
-    ssize_t n;
-    int fl;
-    bool nonblock = false;
-    uint32_t eagain_retries = 0u;
+    struct timespec ts;
 
-    (void)ctx;
-    if (fd < 0 || !buf)
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+XRING_NPU_API int64_t xring_npu_posix_read_timeout(int fd, void *buf, size_t len,
+                                                   uint32_t timeout_ms)
+{
+    uint64_t start_ns;
+    uint64_t timeout_ns;
+    uint64_t deadline_ns;
+
+    if (fd < 0 || !buf || len == 0u)
         return -EINVAL;
-    fl = fcntl(fd, F_GETFL);
-    if (fl >= 0 && (fl & O_NONBLOCK) != 0)
-        nonblock = true;
+
+    start_ns = monotonic_now_ns();
+    timeout_ns = (uint64_t)timeout_ms * UINT64_C(1000000);
+    deadline_ns = (start_ns > UINT64_MAX - timeout_ns)
+                      ? UINT64_MAX
+                      : (start_ns + timeout_ns);
+
     for (;;) {
-        n = read(fd, buf, len);
+        ssize_t n = read(fd, buf, len);
         if (n >= 0)
             return (int64_t)n;
-        if (errno == EINTR)
-            continue;
-        /*
-         * Open-source hpc_rpmsg.c:789-791 returns -EAGAIN on spurious wakeup
-         * even on blocking fds; retry bounded times before surfacing -EAGAIN.
-         */
-        if (errno == EAGAIN && !nonblock && eagain_retries < 16u) {
-            struct timespec ts;
-            eagain_retries++;
-            ts.tv_sec = 0;
-            ts.tv_nsec = 1000000L;
-            (void)nanosleep(&ts, NULL);
+        if (errno == EINTR) {
+            if (timeout_ms > 0u && monotonic_now_ns() >= deadline_ns)
+                return -ETIMEDOUT;
             continue;
         }
-        return -(int64_t)errno;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return -(int64_t)errno;
+
+        if (timeout_ms == 0u)
+            return -ETIMEDOUT;
+
+        for (;;) {
+            uint64_t now_ns = monotonic_now_ns();
+            uint64_t rem_ns;
+            uint64_t ms64;
+            int rem_ms;
+            struct pollfd pfd;
+            int prc;
+
+            if (now_ns >= deadline_ns)
+                return -ETIMEDOUT;
+
+            rem_ns = deadline_ns - now_ns;
+            /* Round up to >= 1 ms so sub-millisecond remainder never busy-spins. */
+            ms64 = (rem_ns + UINT64_C(999999)) / UINT64_C(1000000);
+            if (ms64 == 0u)
+                ms64 = 1u;
+            if (ms64 > (uint64_t)INT_MAX)
+                ms64 = (uint64_t)INT_MAX;
+            rem_ms = (int)ms64;
+
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            prc = poll(&pfd, 1, rem_ms);
+            if (prc > 0) {
+                if ((pfd.revents & POLLNVAL) != 0)
+                    return -EBADF;
+                /* POLLIN / POLLERR / POLLHUP -> retry read(). */
+                break;
+            }
+            if (prc == 0) {
+                if (monotonic_now_ns() >= deadline_ns)
+                    return -ETIMEDOUT;
+                continue;
+            }
+            if (errno == EINTR)
+                continue; /* Recompute remaining deadline from CLOCK_MONOTONIC. */
+            return -(int64_t)errno;
+        }
     }
+}
+
+static int64_t posix_read_chr(void *ctx, int fd, void *buf, size_t len)
+{
+    const struct xring_npu_session *s = (const struct xring_npu_session *)ctx;
+    uint32_t timeout_ms = XRING_NPU_RPMSG_WAIT_TIMEOUT_MS;
+
+    if (s) {
+        uint32_t cfg_ms = (uint32_t)atomic_load(&s->rpmsg_read_timeout_ms);
+        if (cfg_ms > 0u)
+            timeout_ms = cfg_ms;
+    }
+    return xring_npu_posix_read_timeout(fd, buf, len, timeout_ms);
 }
 
 static int64_t posix_write_chr(void *ctx, int fd, const void *buf, size_t len)
@@ -1064,6 +1266,20 @@ static int posix_munmap_dmabuf(void *ctx, void *addr, size_t len)
     if (!addr || len == 0u)
         return -EINVAL;
     return (munmap(addr, len) == 0) ? 0 : -errno;
+}
+
+static int posix_backing_id(void *ctx, int fd, uint64_t *out_dev, uint64_t *out_ino)
+{
+    struct stat st;
+
+    (void)ctx;
+    if (fd < 0 || !out_dev || !out_ino)
+        return -EINVAL;
+    if (fstat(fd, &st) != 0)
+        return -errno;
+    *out_dev = (uint64_t)st.st_dev;
+    *out_ino = (uint64_t)st.st_ino;
+    return 0;
 }
 
 static uint32_t current_tid_u32(void)
@@ -1175,38 +1391,11 @@ static struct xring_npu_mock_dmabuf *mock_find_dmabuf_fd(struct xring_npu_mock_d
     return NULL;
 }
 
-static struct xring_npu_mock_dmabuf *mock_find_dmabuf_mcu_va(struct xring_npu_mock_dev *m,
-                                                             uint32_t mcu_va)
-{
-    uint32_t i;
-
-    if (mcu_va == 0u)
-        return NULL;
-    for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
-        if (m->maps[i].active && m->maps[i].mcu_da == mcu_va)
-            return mock_find_dmabuf_fd(m, m->maps[i].fd);
-    }
-    return NULL;
-}
-
-static struct xring_npu_mock_dmabuf *mock_find_dmabuf_vip_da(struct xring_npu_mock_dev *m,
-                                                             uint32_t vip_da)
-{
-    uint32_t i;
-
-    if (vip_da == 0u)
-        return NULL;
-    for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
-        if (m->maps[i].active && m->maps[i].vip_da == vip_da)
-            return mock_find_dmabuf_fd(m, m->maps[i].fd);
-    }
-    return NULL;
-}
-
-static struct xring_npu_mock_dmabuf *mock_find_dmabuf_mcu_range(struct xring_npu_mock_dev *m,
-                                                                uint32_t mcu_va,
-                                                                uint32_t span,
-                                                                uint32_t *out_off)
+static struct xring_npu_mock_dmabuf *mock_find_dmabuf_mcu_range_ex(struct xring_npu_mock_dev *m,
+                                                                   uint32_t mcu_va,
+                                                                   uint32_t span,
+                                                                   uint32_t *out_off,
+                                                                   uint32_t *out_eff_len)
 {
     uint32_t i;
 
@@ -1216,9 +1405,59 @@ static struct xring_npu_mock_dmabuf *mock_find_dmabuf_mcu_range(struct xring_npu
         if (m->maps[i].active && m->maps[i].mcu_da != 0u && mcu_va >= m->maps[i].mcu_da) {
             uint64_t off = (uint64_t)(mcu_va - m->maps[i].mcu_da);
             struct xring_npu_mock_dmabuf *db = mock_find_dmabuf_fd(m, m->maps[i].fd);
-            if (db && db->backing && off + (uint64_t)span <= (uint64_t)db->size) {
+            uint64_t eff_len;
+            if (!db || !db->backing)
+                continue;
+            /* Hard-bound accessible range to min(mapping_len, actual backing_len) without overflow */
+            eff_len = ((uint64_t)m->maps[i].size < (uint64_t)db->size)
+                          ? (uint64_t)m->maps[i].size
+                          : (uint64_t)db->size;
+            if (off <= eff_len && (uint64_t)span <= eff_len - off) {
                 if (out_off)
                     *out_off = (uint32_t)off;
+                if (out_eff_len)
+                    *out_eff_len = (uint32_t)eff_len;
+                return db;
+            }
+        }
+    }
+    return NULL;
+}
+
+static struct xring_npu_mock_dmabuf *mock_find_dmabuf_mcu_range(struct xring_npu_mock_dev *m,
+                                                                uint32_t mcu_va,
+                                                                uint32_t span,
+                                                                uint32_t *out_off)
+{
+    return mock_find_dmabuf_mcu_range_ex(m, mcu_va, span, out_off, NULL);
+}
+
+static struct xring_npu_mock_dmabuf *mock_find_dmabuf_vip_range_ex(struct xring_npu_mock_dev *m,
+                                                                   uint32_t vip_da,
+                                                                   uint32_t span,
+                                                                   uint32_t *out_off,
+                                                                   uint32_t *out_eff_len)
+{
+    uint32_t i;
+
+    if (vip_da == 0u || span == 0u)
+        return NULL;
+    for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
+        if (m->maps[i].active && m->maps[i].vip_da != 0u && vip_da >= m->maps[i].vip_da) {
+            uint64_t off = (uint64_t)(vip_da - m->maps[i].vip_da);
+            struct xring_npu_mock_dmabuf *db = mock_find_dmabuf_fd(m, m->maps[i].fd);
+            uint64_t eff_len;
+            if (!db || !db->backing)
+                continue;
+            /* Hard-bound accessible range to min(mapping_len, actual backing_len) without overflow */
+            eff_len = ((uint64_t)m->maps[i].size < (uint64_t)db->size)
+                          ? (uint64_t)m->maps[i].size
+                          : (uint64_t)db->size;
+            if (off <= eff_len && (uint64_t)span <= eff_len - off) {
+                if (out_off)
+                    *out_off = (uint32_t)off;
+                if (out_eff_len)
+                    *out_eff_len = (uint32_t)eff_len;
                 return db;
             }
         }
@@ -1231,22 +1470,7 @@ static struct xring_npu_mock_dmabuf *mock_find_dmabuf_vip_range(struct xring_npu
                                                                 uint32_t span,
                                                                 uint32_t *out_off)
 {
-    uint32_t i;
-
-    if (vip_da == 0u || span == 0u)
-        return NULL;
-    for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
-        if (m->maps[i].active && m->maps[i].vip_da != 0u && vip_da >= m->maps[i].vip_da) {
-            uint64_t off = (uint64_t)(vip_da - m->maps[i].vip_da);
-            struct xring_npu_mock_dmabuf *db = mock_find_dmabuf_fd(m, m->maps[i].fd);
-            if (db && db->backing && off + (uint64_t)span <= (uint64_t)db->size) {
-                if (out_off)
-                    *out_off = (uint32_t)off;
-                return db;
-            }
-        }
-    }
-    return NULL;
+    return mock_find_dmabuf_vip_range_ex(m, vip_da, span, out_off, NULL);
 }
 
 static bool mock_dmabuf_is_mapped(const struct xring_npu_mock_dev *m, int32_t fd)
@@ -1268,21 +1492,6 @@ static bool mock_id_table_has(const uint32_t *arr, const bool *used,
     for (i = 0u; i < cap; i++) {
         if (used[i] && arr[i] == id)
             return true;
-    }
-    return false;
-}
-
-static bool mock_id_table_add(uint32_t *arr, bool *used,
-                              uint32_t cap, uint32_t id)
-{
-    uint32_t i;
-
-    for (i = 0u; i < cap; i++) {
-        if (!used[i]) {
-            used[i] = true;
-            arr[i] = id;
-            return true;
-        }
     }
     return false;
 }
@@ -1419,6 +1628,7 @@ static int mock_close(void *ctx, int fd)
     case MOCK_FD_RPMSG:
         if (!m->ctrl_ep.active) { rc = -EBADF; break; }
         memset(&m->ctrl_ep, 0, sizeof(m->ctrl_ep));
+        memset(m->maps, 0, sizeof(m->maps));
         m->rpmsg_open = false;
         m->open_fd_count--;
         break;
@@ -1470,7 +1680,18 @@ static int mock_close(void *ctx, int fd)
             if (!m->dmabufs[idx].active) {
                 rc = -EBADF;
             } else {
-                free(m->dmabufs[idx].backing);
+                void *backing_ptr = m->dmabufs[idx].backing;
+                bool shared = false;
+                uint32_t j;
+                for (j = 0u; j < XRING_NPU_MOCK_MAX_DMABUFS; j++) {
+                    if (j != idx && m->dmabufs[j].active &&
+                        m->dmabufs[j].backing == backing_ptr && backing_ptr != NULL) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (!shared)
+                    free(backing_ptr);
                 memset(&m->dmabufs[idx], 0, sizeof(m->dmabufs[idx]));
                 m->open_fd_count--;
             }
@@ -1566,10 +1787,18 @@ static int mock_ioctl(void *ctx, int fd, uint32_t req, void *arg)
                     rc = -ENOMEM;
                 } else {
                     int free_i = -1;
+                    bool dup_active = false;
                     for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
-                        if (!m->maps[i].active) { free_i = (int)i; break; }
+                        if (m->maps[i].active) {
+                            if (m->maps[i].fd == mi->fd && m->maps[i].size == mi->size)
+                                dup_active = true;
+                        } else if (free_i < 0) {
+                            free_i = (int)i;
+                        }
                     }
-                    if (free_i < 0) {
+                    if (dup_active) {
+                        rc = -EEXIST;
+                    } else if (free_i < 0) {
                         mi->heap_status = 1;
                         rc = -ENOMEM;
                     } else {
@@ -1630,6 +1859,8 @@ static int mock_ioctl(void *ctx, int fd, uint32_t req, void *arg)
             uint32_t i;
             if (!mi) {
                 rc = -EFAULT;
+            } else if (m->inject_unmap_fail) {
+                rc = -EIO;
             } else {
                 rc = 0;
                 for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
@@ -1739,6 +1970,8 @@ static int mock_ioctl(void *ctx, int fd, uint32_t req, void *arg)
                             m->dmabufs[free_i].active = true;
                             m->dmabufs[free_i].fd = (int32_t)(MOCK_FD_DMABUF_BASE + free_i);
                             m->dmabufs[free_i].size = ps;
+                            m->next_dmabuf_backing_id++;
+                            m->dmabufs[free_i].backing_id = m->next_dmabuf_backing_id;
                             m->dmabufs[free_i].backing = mem;
                             m->open_fd_count++;
                             m->dmabuf_alloc_count++;
@@ -1761,6 +1994,26 @@ static int mock_ioctl(void *ctx, int fd, uint32_t req, void *arg)
                        (sy->flags & ~(uint64_t)XRING_NPU_DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0u ||
                        (sy->flags & (uint64_t)XRING_NPU_DMA_BUF_SYNC_RW) == 0u) {
                 rc = -EINVAL;
+            } else if (m->inject_sync_fail_flags != 0u &&
+                       (sy->flags & (uint64_t)m->inject_sync_fail_flags) ==
+                           (uint64_t)m->inject_sync_fail_flags &&
+                       (m->inject_sync_fail_fd <= 0 || db->fd == m->inject_sync_fail_fd)) {
+                if (m->inject_sync_fail_countdown > 0u) {
+                    m->inject_sync_fail_countdown--;
+                    if ((sy->flags & (uint64_t)XRING_NPU_DMA_BUF_SYNC_END) != 0u) {
+                        db->sync_end_cnt++;
+                        if (mock_dmabuf_is_mapped(m, db->fd))
+                            db->sync_end_mapped_cnt++;
+                        m->dmabuf_sync_end_count++;
+                    } else {
+                        db->sync_start_cnt++;
+                        m->dmabuf_sync_start_count++;
+                    }
+                    db->last_sync_flags = (uint32_t)sy->flags;
+                    rc = 0;
+                } else {
+                    rc = -EIO;
+                }
             } else {
                 if ((sy->flags & (uint64_t)XRING_NPU_DMA_BUF_SYNC_END) != 0u) {
                     db->sync_end_cnt++;
@@ -1790,20 +2043,23 @@ static int mock_ioctl(void *ctx, int fd, uint32_t req, void *arg)
 static int32_t mock_validate_ntd_dmabuf(struct xring_npu_mock_dev *m,
                                         uint32_t ntd_va, uint32_t ntd_len)
 {
-    struct xring_npu_mock_dmabuf *db = mock_find_dmabuf_mcu_va(m, ntd_va);
+    struct xring_npu_mock_dmabuf *db;
     const uint8_t *base;
     struct xring_npu_ntd_wire_hdr hdr;
+    uint32_t ntd_off = 0u;
+    uint32_t ntd_eff = 0u;
     uint32_t vtd_ptr_off;
     uint32_t vtd0_va;
     uint32_t vtd0_off;
     struct xring_npu_vtd_wire vtd0;
 
-    if (!db || !db->backing)
-        return 0; /* synthetic raw-fd mapping without DMA-BUF backing */
+    if (ntd_len < sizeof(hdr))
+        return -EINVAL;
+    db = mock_find_dmabuf_mcu_range_ex(m, ntd_va, ntd_len, &ntd_off, &ntd_eff);
+    if (!db || !db->backing || ntd_off != 0u || ntd_len > db->size || ntd_len > ntd_eff)
+        return -EFAULT; /* Reject unmapped/undersized/non-DMA-BUF NTD (never forge pass) */
     if (db->sync_end_mapped_cnt == 0u)
         return -EIO;
-    if (ntd_len < sizeof(hdr) || ntd_len > db->size)
-        return -EINVAL;
     base = (const uint8_t *)db->backing;
     memcpy(&hdr, base, sizeof(hdr));
     if (hdr.network_num == 0u || hdr.network_num > XRING_NPU_NTD_MAX_NETWORKS)
@@ -1826,25 +2082,60 @@ static int32_t mock_validate_ntd_dmabuf(struct xring_npu_mock_dev *m,
 }
 
 static int32_t mock_exec_patchio_transform(struct xring_npu_mock_dev *m,
+                                           uint32_t ntd_mcu_va,
+                                           uint32_t ntd_len,
                                            uint32_t patchio_va,
                                            uint32_t patchio_len)
 {
-    struct xring_npu_mock_dmabuf *pio_db = mock_find_dmabuf_mcu_va(m, patchio_va);
+    struct xring_npu_mock_dmabuf *pio_db;
+    struct xring_npu_mock_dmabuf *ntd_db;
     struct xring_npu_mock_dmabuf *in_dbs[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_mock_dmabuf *out_dbs[XRING_NPU_NBG_MAX_TENSORS];
     uint32_t in_das[XRING_NPU_NBG_MAX_TENSORS];
     uint32_t out_das[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t in_offs[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t out_offs[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t in_eff_lens[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t out_eff_lens[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t in_req_lens[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t out_req_lens[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t in_lens[XRING_NPU_NBG_MAX_TENSORS];
+    uint8_t  in_folds[XRING_NPU_NBG_MAX_TENSORS];
     const uint8_t *p;
+    const uint8_t *nb;
+    uint32_t pio_off = 0u, pio_eff = 0u;
+    uint32_t ntd_off = 0u, ntd_eff = 0u;
     uint32_t off = 0u;
     uint32_t in_cnt, out_cnt, i, o;
     uint8_t cmd_tag = 0x3Cu;
+    bool is_linked_ntd = false;
+    struct xring_npu_ntd_wire_hdr nh;
+    struct xring_npu_vtd_wire vw;
+    struct xring_npu_subtask_wire linked_sw;
+    uint32_t linked_ip_arr_off = 0u;
 
-    if (!pio_db || !pio_db->backing)
-        return 0;
+    memset(in_dbs, 0, sizeof(in_dbs));
+    memset(out_dbs, 0, sizeof(out_dbs));
+    memset(in_das, 0, sizeof(in_das));
+    memset(out_das, 0, sizeof(out_das));
+    memset(in_offs, 0, sizeof(in_offs));
+    memset(out_offs, 0, sizeof(out_offs));
+    memset(in_eff_lens, 0, sizeof(in_eff_lens));
+    memset(out_eff_lens, 0, sizeof(out_eff_lens));
+    memset(in_req_lens, 0, sizeof(in_req_lens));
+    memset(out_req_lens, 0, sizeof(out_req_lens));
+    memset(in_lens, 0, sizeof(in_lens));
+    memset(in_folds, 0, sizeof(in_folds));
+    memset(&linked_sw, 0, sizeof(linked_sw));
+
+    if (patchio_len < 8u)
+        return -EINVAL;
+    pio_db = mock_find_dmabuf_mcu_range_ex(m, patchio_va, patchio_len, &pio_off, &pio_eff);
+    if (!pio_db || !pio_db->backing || pio_off != 0u ||
+        patchio_len > pio_db->size || patchio_len > pio_eff)
+        return -EFAULT; /* Reject missing/undersized PatchIO DMA-BUF backing (never forge pass) */
     if (pio_db->sync_end_mapped_cnt == 0u)
         return -EIO;
-    if (patchio_len < 8u || patchio_len > pio_db->size)
-        return -EINVAL;
 
     p = (const uint8_t *)pio_db->backing;
     in_cnt = read_le32_rt(p + off);
@@ -1854,13 +2145,10 @@ static int32_t mock_exec_patchio_transform(struct xring_npu_mock_dev *m,
     if ((uint64_t)off + (uint64_t)in_cnt * 4u + 4u > (uint64_t)patchio_len)
         return -EINVAL;
     for (i = 0u; i < in_cnt; i++) {
-        uint32_t da = read_le32_rt(p + off);
+        in_das[i] = read_le32_rt(p + off);
         off += 4u;
-        in_das[i] = da;
-        in_dbs[i] = mock_find_dmabuf_vip_da(m, da);
-        if (!in_dbs[i] || !in_dbs[i]->backing || in_dbs[i]->size == 0u ||
-            in_dbs[i]->sync_end_mapped_cnt == 0u)
-            return -EINVAL;
+        if (in_das[i] == 0u)
+            return -EFAULT;
     }
     out_cnt = read_le32_rt(p + off);
     off += 4u;
@@ -1869,199 +2157,357 @@ static int32_t mock_exec_patchio_transform(struct xring_npu_mock_dev *m,
     if ((uint64_t)off + (uint64_t)out_cnt * 4u > (uint64_t)patchio_len)
         return -EINVAL;
     for (o = 0u; o < out_cnt; o++) {
-        uint32_t da = read_le32_rt(p + off);
+        out_das[o] = read_le32_rt(p + off);
         off += 4u;
-        out_das[o] = da;
-        out_dbs[o] = mock_find_dmabuf_vip_da(m, da);
-        if (!out_dbs[o] || !out_dbs[o]->backing || out_dbs[o]->size == 0u)
-            return -EINVAL;
+        if (out_das[o] == 0u)
+            return -EFAULT;
     }
 
     /*
-     * Validate and process NTD command descriptors:
-     *  - Legacy XNCB v1: VTD.cmd_desc[0].physical_vip_da != 0 (hash first 64B).
-     *  - Independent VIP9000 linked NTD: VTD.cmd_desc[0..2] == 0 and Subtask[0]
-     *    holds cmd_desc[0]=init_states (160B FE preamble + LINK) and
-     *    cmd_desc[2]=main_cmd (+ patch16[]) plus grouped 28B io_patch[] records
-     *    whose live PatchIO relocations are applied directly into Command_Mem.
+     * Validate NTD command descriptors and extract exact required tensor byte lengths
+     * (io_patch[].size_align64) BEFORE validating/touching any tensor DMA-BUF backing.
+     *  - Legacy XNCB v1: VTD.cmd_desc[0].physical_vip_da != 0 (hash first 64B + read subtask io_patches).
+     *  - Independent VIP9000 linked NTD: VTD.cmd_desc[0..2] == 0 and Subtask[0] holds
+     *    cmd_desc[0]=init_states, cmd_desc[2]=main_cmd (+ patch16[]), and grouped 28B io_patch[].
      */
-    if (m->last_ntd_mcu_va != 0u) {
-        struct xring_npu_mock_dmabuf *ntd_db = mock_find_dmabuf_mcu_va(m, m->last_ntd_mcu_va);
-        if (ntd_db && ntd_db->backing && m->last_ntd_len >= sizeof(struct xring_npu_ntd_wire_hdr)) {
-            const uint8_t *nb = (const uint8_t *)ntd_db->backing;
-            struct xring_npu_ntd_wire_hdr nh;
-            memcpy(&nh, nb, sizeof(nh));
-            if (nh.vtd_ptr_arr_mcu_va >= m->last_ntd_mcu_va) {
-                uint32_t po = nh.vtd_ptr_arr_mcu_va - m->last_ntd_mcu_va;
-                if ((uint64_t)po + 4u <= (uint64_t)m->last_ntd_len) {
-                    uint32_t vva = read_le32_rt(nb + po);
-                    if (vva >= m->last_ntd_mcu_va) {
-                        uint32_t vo = vva - m->last_ntd_mcu_va;
-                        if ((uint64_t)vo + sizeof(struct xring_npu_vtd_wire) <= (uint64_t)m->last_ntd_len) {
-                            struct xring_npu_vtd_wire vw;
-                            memcpy(&vw, nb + vo, sizeof(vw));
-                            if (vw.cmd_desc[0].physical_vip_da != 0u) {
-                                struct xring_npu_mock_dmabuf *cdb =
-                                    mock_find_dmabuf_vip_da(m, vw.cmd_desc[0].physical_vip_da);
-                                if (cdb && cdb->backing && cdb->size > 0u) {
-                                    const uint8_t *cb = (const uint8_t *)cdb->backing;
-                                    uint32_t csz = (vw.cmd_desc[0].size < cdb->size)
-                                                   ? vw.cmd_desc[0].size : cdb->size;
-                                    uint32_t ci;
-                                    for (ci = 0u; ci < csz && ci < 64u; ci++)
-                                        cmd_tag ^= cb[ci];
-                                }
-                            } else if (vw.subtask_count >= 1u &&
-                                       vw.subtasks_mcu_va >= m->last_ntd_mcu_va) {
-                                uint32_t so = vw.subtasks_mcu_va - m->last_ntd_mcu_va;
-                                struct xring_npu_subtask_wire sw;
-                                struct xring_npu_mock_dmabuf *init_db, *init_mcu_db;
-                                struct xring_npu_mock_dmabuf *cmd_db, *cmd_mcu_db;
-                                uint32_t init_off = 0u, init_moff = 0u;
-                                uint32_t main_off = 0u, main_moff = 0u;
-                                uint32_t p16_i, ip_i, ci;
+    if (ntd_mcu_va == 0u ||
+        ntd_len < sizeof(struct xring_npu_ntd_wire_hdr))
+        return -EFAULT;
+    ntd_db = mock_find_dmabuf_mcu_range_ex(m, ntd_mcu_va, ntd_len,
+                                           &ntd_off, &ntd_eff);
+    if (!ntd_db || !ntd_db->backing || ntd_off != 0u ||
+        ntd_len > ntd_db->size || ntd_len > ntd_eff)
+        return -EFAULT;
 
-                                if ((uint64_t)so + sizeof(sw) > (uint64_t)m->last_ntd_len)
-                                    return -EBADMSG;
-                                memcpy(&sw, nb + so, sizeof(sw));
+    nb = (const uint8_t *)ntd_db->backing;
+    memcpy(&nh, nb, sizeof(nh));
+    if (nh.vtd_ptr_arr_mcu_va < ntd_mcu_va)
+        return -EBADMSG;
+    {
+        uint32_t po = nh.vtd_ptr_arr_mcu_va - ntd_mcu_va;
+        uint32_t vva, vo;
+        if ((uint64_t)po + 4u > (uint64_t)ntd_len)
+            return -EBADMSG;
+        vva = read_le32_rt(nb + po);
+        if (vva < ntd_mcu_va)
+            return -EBADMSG;
+        vo = vva - ntd_mcu_va;
+        if ((uint64_t)vo + sizeof(struct xring_npu_vtd_wire) > (uint64_t)ntd_len)
+            return -EBADMSG;
+        memcpy(&vw, nb + vo, sizeof(vw));
+    }
 
-                                /* Verify Subtask[0].cmd_desc[0] (160B FE preamble + LINK). */
-                                if (sw.cmd_desc[0].size != XRING_NPU_VIP_PREAMBLE_BYTES)
-                                    return -EBADMSG;
-                                init_db = mock_find_dmabuf_vip_range(
-                                    m, sw.cmd_desc[0].id_or_addr, sw.cmd_desc[0].size, &init_off);
-                                init_mcu_db = mock_find_dmabuf_mcu_range(
-                                    m, sw.cmd_desc[0].physical_vip_da, sw.cmd_desc[0].size, &init_moff);
-                                if (!init_db || init_db != init_mcu_db || init_off != init_moff ||
-                                    init_db->sync_end_mapped_cnt == 0u)
-                                    return -EFAULT;
-                                {
-                                    const uint8_t *ib = (const uint8_t *)init_db->backing + init_off;
-                                    if (read_le32_rt(ib + 0x00u) != 0x0801028Au ||
-                                        (read_le32_rt(ib + 0x98u) & 0xF0000000u) != 0x40000000u ||
-                                        read_le32_rt(ib + 0x9Cu) != sw.cmd_desc[2].id_or_addr)
-                                        return -EBADMSG;
-                                    for (ci = 0u; ci < 64u; ci++)
-                                        cmd_tag ^= ib[ci];
-                                }
+    if (vw.cmd_desc[0].physical_vip_da != 0u) {
+        uint32_t cdb_span = vw.cmd_desc[0].size;
+        uint32_t cdb_off = 0u, cdb_eff = 0u;
+        struct xring_npu_mock_dmabuf *cdb;
+        const uint8_t *cb;
+        uint32_t csz, ci;
+        uint32_t so, st_i;
 
-                                /* Verify Subtask[0].cmd_desc[2] (main_cmd + patch16[]). */
-                                if (sw.cmd_desc[2].size == 0u)
-                                    return -EBADMSG;
-                                cmd_db = mock_find_dmabuf_vip_range(
-                                    m, sw.cmd_desc[2].id_or_addr, sw.cmd_desc[2].size, &main_off);
-                                cmd_mcu_db = mock_find_dmabuf_mcu_range(
-                                    m, sw.cmd_desc[2].physical_vip_da, sw.cmd_desc[2].size, &main_moff);
-                                if (!cmd_db || cmd_db != cmd_mcu_db || main_off != main_moff ||
-                                    cmd_db->sync_end_mapped_cnt == 0u)
-                                    return -EFAULT;
-                                /* Mix address-invariant task fingerprint so output is IOVA-independent. */
-                                cmd_tag ^= (uint8_t)(sw.cmd_desc[2].size & 0xFFu);
-                                cmd_tag ^= (uint8_t)((sw.cmd_desc[2].size >> 8) & 0xFFu);
-                                cmd_tag ^= (uint8_t)(sw.cmd_desc[2].patch_cnt & 0xFFu);
-                                cmd_tag ^= (uint8_t)(sw.io_patch_count & 0xFFu);
-                                cmd_tag ^= (uint8_t)(vw.core_count & 0xFFu);
+        if (cdb_span == 0u)
+            return -EBADMSG;
+        cdb = mock_find_dmabuf_vip_range_ex(
+            m, vw.cmd_desc[0].physical_vip_da, cdb_span, &cdb_off, &cdb_eff);
+        if (!cdb || !cdb->backing || cdb_off > cdb_eff || cdb_span > cdb_eff - cdb_off)
+            return -EFAULT;
+        cb = (const uint8_t *)cdb->backing + cdb_off;
+        csz = cdb_span;
+        for (ci = 0u; ci < csz && ci < 64u; ci++)
+            cmd_tag ^= cb[ci];
 
-                                if (sw.cmd_desc[2].patch_cnt > 0u) {
-                                    uint32_t p16_off;
-                                    if (sw.cmd_desc[2].patch16_mcu_va < m->last_ntd_mcu_va)
-                                        return -EBADMSG;
-                                    p16_off = sw.cmd_desc[2].patch16_mcu_va - m->last_ntd_mcu_va;
-                                    if ((uint64_t)p16_off + (uint64_t)sw.cmd_desc[2].patch_cnt * 16u >
-                                        (uint64_t)m->last_ntd_len)
-                                        return -EBADMSG;
-                                    for (p16_i = 0u; p16_i < sw.cmd_desc[2].patch_cnt; p16_i++) {
-                                        const uint8_t *pe = nb + p16_off + (size_t)p16_i * 16u;
-                                        uint32_t pt = read_le32_rt(pe + 0x00u);
-                                        uint32_t psz = read_le32_rt(pe + 0x08u);
-                                        uint32_t pva = read_le32_rt(pe + 0x0Cu);
-                                        uint32_t dummy_off = 0u;
-                                        if ((pt != XRING_NPU_VIP_PATCH16_CHIP_SELECT &&
-                                             pt != XRING_NPU_VIP_PATCH16_MULTIVIP_SYNC) ||
-                                            psz < 8u ||
-                                            !mock_find_dmabuf_mcu_range(m, pva, psz, &dummy_off))
-                                            return -EFAULT;
-                                    }
-                                }
-
-                                /* Simulate MCU live PatchIO address patching into Command_Mem. */
-                                if (sw.io_patch_count > 0u) {
-                                    uint32_t ip_arr_off;
-                                    if (sw.io_patches_mcu_va < m->last_ntd_mcu_va)
-                                        return -EBADMSG;
-                                    ip_arr_off = sw.io_patches_mcu_va - m->last_ntd_mcu_va;
-                                    if ((uint64_t)ip_arr_off +
-                                        (uint64_t)sw.io_patch_count * sizeof(struct xring_npu_iopatch_wire) >
-                                        (uint64_t)m->last_ntd_len)
-                                        return -EBADMSG;
-                                    for (ip_i = 0u; ip_i < sw.io_patch_count; ip_i++) {
-                                        struct xring_npu_iopatch_wire ipw;
-                                        uint32_t o0, o1, o2, k;
-                                        uint32_t base_da;
-                                        memcpy(&ipw, nb + ip_arr_off +
-                                               (size_t)ip_i * sizeof(ipw), sizeof(ipw));
-                                        if (ipw.type == XRING_NPU_IOPATCH_TYPE_INPUT) {
-                                            if (ipw.index >= in_cnt)
-                                                return -EBADMSG;
-                                            base_da = in_das[ipw.index];
-                                        } else if (ipw.type == XRING_NPU_IOPATCH_TYPE_OUTPUT) {
-                                            if (ipw.index >= out_cnt)
-                                                return -EBADMSG;
-                                            base_da = out_das[ipw.index];
-                                        } else {
-                                            return -EBADMSG;
-                                        }
-                                        if (ipw.count == 0u)
-                                            continue;
-                                        if (ipw.offsets_mcu_va < m->last_ntd_mcu_va ||
-                                            ipw.src_offsets_mcu_va < m->last_ntd_mcu_va ||
-                                            ipw.transformed_mcu_va < m->last_ntd_mcu_va)
-                                            return -EBADMSG;
-                                        o0 = ipw.offsets_mcu_va - m->last_ntd_mcu_va;
-                                        o1 = ipw.src_offsets_mcu_va - m->last_ntd_mcu_va;
-                                        o2 = ipw.transformed_mcu_va - m->last_ntd_mcu_va;
-                                        if ((uint64_t)o0 + (uint64_t)ipw.count * 4u > (uint64_t)m->last_ntd_len ||
-                                            (uint64_t)o1 + (uint64_t)ipw.count * 4u > (uint64_t)m->last_ntd_len ||
-                                            (uint64_t)o2 + (uint64_t)ipw.count * 4u > (uint64_t)m->last_ntd_len)
-                                            return -EBADMSG;
-                                        for (k = 0u; k < ipw.count; k++) {
-                                            uint32_t t_va = read_le32_rt(nb + o0 + (size_t)k * 4u);
-                                            uint32_t s_off = read_le32_rt(nb + o1 + (size_t)k * 4u);
-                                            uint32_t xform = read_le32_rt(nb + o2 + (size_t)k * 4u);
-                                            uint32_t w_off = 0u;
-                                            struct xring_npu_mock_dmabuf *tdb =
-                                                mock_find_dmabuf_mcu_range(m, t_va, 4u, &w_off);
-                                            uint8_t *wp;
-                                            uint32_t orig_w, patched_w;
-                                            if (!tdb || xform > 1u ||
-                                                (uint64_t)base_da + (uint64_t)s_off > UINT32_MAX)
-                                                return -EFAULT;
-                                            wp = (uint8_t *)tdb->backing + w_off;
-                                            orig_w = read_le32_rt(wp);
-                                            patched_w = xring_npu_vip_apply_patch_word(
-                                                orig_w, base_da + s_off, xform);
-                                            write_le32_rt(wp, patched_w);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+        /*
+         * Legacy XNCB v1 MUST provide subtask io_patch metadata covering EVERY
+         * input and output tensor with an explicit non-zero byte length; never
+         * fall back to need=1u or remaining mapping length.
+         */
+        if (vw.subtask_count == 0u || vw.subtasks_mcu_va < ntd_mcu_va)
+            return -EBADMSG;
+        so = vw.subtasks_mcu_va - ntd_mcu_va;
+        if ((uint64_t)so + (uint64_t)vw.subtask_count * sizeof(struct xring_npu_subtask_wire) >
+            (uint64_t)ntd_len)
+            return -EBADMSG;
+        for (st_i = 0u; st_i < vw.subtask_count; st_i++) {
+            struct xring_npu_subtask_wire sw;
+            uint32_t ip_arr_off, ip_i;
+            memcpy(&sw, nb + so + (size_t)st_i * sizeof(sw), sizeof(sw));
+            if (sw.io_patch_count == 0u)
+                continue;
+            if (sw.io_patches_mcu_va < ntd_mcu_va)
+                return -EBADMSG;
+            ip_arr_off = sw.io_patches_mcu_va - ntd_mcu_va;
+            if ((uint64_t)ip_arr_off +
+                (uint64_t)sw.io_patch_count * sizeof(struct xring_npu_iopatch_wire) >
+                (uint64_t)ntd_len)
+                return -EBADMSG;
+            for (ip_i = 0u; ip_i < sw.io_patch_count; ip_i++) {
+                struct xring_npu_iopatch_wire ipw;
+                uint32_t req_len;
+                memcpy(&ipw, nb + ip_arr_off + (size_t)ip_i * sizeof(ipw), sizeof(ipw));
+                if (ipw.type == XRING_NPU_IOPATCH_TYPE_INPUT) {
+                    if (ipw.index >= in_cnt || ipw.size_align64 == 0u)
+                        return -EBADMSG;
+                    if (ipw.size_align64 > in_req_lens[ipw.index])
+                        in_req_lens[ipw.index] = ipw.size_align64;
+                    req_len = in_req_lens[ipw.index];
+                } else if (ipw.type == XRING_NPU_IOPATCH_TYPE_OUTPUT) {
+                    if (ipw.index >= out_cnt || ipw.size_align64 == 0u)
+                        return -EBADMSG;
+                    if (ipw.size_align64 > out_req_lens[ipw.index])
+                        out_req_lens[ipw.index] = ipw.size_align64;
+                    req_len = out_req_lens[ipw.index];
+                } else {
+                    return -EBADMSG;
+                }
+                if (ipw.count > 0u) {
+                    uint32_t o0, o1, o2, k;
+                    if (ipw.offsets_mcu_va < ntd_mcu_va ||
+                        ipw.src_offsets_mcu_va < ntd_mcu_va ||
+                        ipw.transformed_mcu_va < ntd_mcu_va)
+                        return -EBADMSG;
+                    o0 = ipw.offsets_mcu_va - ntd_mcu_va;
+                    o1 = ipw.src_offsets_mcu_va - ntd_mcu_va;
+                    o2 = ipw.transformed_mcu_va - ntd_mcu_va;
+                    if ((uint64_t)o0 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len ||
+                        (uint64_t)o1 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len ||
+                        (uint64_t)o2 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len)
+                        return -EBADMSG;
+                    for (k = 0u; k < ipw.count; k++) {
+                        uint32_t s_off = read_le32_rt(nb + o1 + (size_t)k * 4u);
+                        if (s_off >= req_len)
+                            return -EFAULT;
                     }
                 }
             }
         }
+    } else if (vw.subtask_count >= 1u &&
+               vw.subtasks_mcu_va >= ntd_mcu_va) {
+        uint32_t so = vw.subtasks_mcu_va - ntd_mcu_va;
+        struct xring_npu_mock_dmabuf *init_db, *init_mcu_db;
+        struct xring_npu_mock_dmabuf *cmd_db, *cmd_mcu_db;
+        uint32_t init_off = 0u, init_moff = 0u;
+        uint32_t main_off = 0u, main_moff = 0u;
+        uint32_t p16_i, ip_i, ci;
+
+        is_linked_ntd = true;
+        if ((uint64_t)so + sizeof(linked_sw) > (uint64_t)ntd_len)
+            return -EBADMSG;
+        memcpy(&linked_sw, nb + so, sizeof(linked_sw));
+
+        /* Verify Subtask[0].cmd_desc[0] (160B FE preamble + LINK). */
+        if (linked_sw.cmd_desc[0].size != XRING_NPU_VIP_PREAMBLE_BYTES)
+            return -EBADMSG;
+        init_db = mock_find_dmabuf_vip_range(
+            m, linked_sw.cmd_desc[0].id_or_addr, linked_sw.cmd_desc[0].size, &init_off);
+        init_mcu_db = mock_find_dmabuf_mcu_range(
+            m, linked_sw.cmd_desc[0].physical_vip_da, linked_sw.cmd_desc[0].size, &init_moff);
+        if (!init_db || init_db != init_mcu_db || init_off != init_moff ||
+            init_db->sync_end_mapped_cnt == 0u)
+            return -EFAULT;
+        {
+            const uint8_t *ib = (const uint8_t *)init_db->backing + init_off;
+            if (read_le32_rt(ib + 0x00u) != 0x0801028Au ||
+                (read_le32_rt(ib + 0x98u) & 0xF0000000u) != 0x40000000u ||
+                read_le32_rt(ib + 0x9Cu) != linked_sw.cmd_desc[2].id_or_addr)
+                return -EBADMSG;
+            for (ci = 0u; ci < 64u; ci++)
+                cmd_tag ^= ib[ci];
+        }
+
+        /* Verify Subtask[0].cmd_desc[2] (main_cmd + patch16[]). */
+        if (linked_sw.cmd_desc[2].size == 0u)
+            return -EBADMSG;
+        cmd_db = mock_find_dmabuf_vip_range(
+            m, linked_sw.cmd_desc[2].id_or_addr, linked_sw.cmd_desc[2].size, &main_off);
+        cmd_mcu_db = mock_find_dmabuf_mcu_range(
+            m, linked_sw.cmd_desc[2].physical_vip_da, linked_sw.cmd_desc[2].size, &main_moff);
+        if (!cmd_db || cmd_db != cmd_mcu_db || main_off != main_moff ||
+            cmd_db->sync_end_mapped_cnt == 0u)
+            return -EFAULT;
+        /* Mix address-invariant task fingerprint so output is IOVA-independent. */
+        cmd_tag ^= (uint8_t)(linked_sw.cmd_desc[2].size & 0xFFu);
+        cmd_tag ^= (uint8_t)((linked_sw.cmd_desc[2].size >> 8) & 0xFFu);
+        cmd_tag ^= (uint8_t)(linked_sw.cmd_desc[2].patch_cnt & 0xFFu);
+        cmd_tag ^= (uint8_t)(linked_sw.io_patch_count & 0xFFu);
+        cmd_tag ^= (uint8_t)(vw.core_count & 0xFFu);
+
+        if (linked_sw.cmd_desc[2].patch_cnt > 0u) {
+            uint32_t p16_off;
+            if (linked_sw.cmd_desc[2].patch16_mcu_va < ntd_mcu_va)
+                return -EBADMSG;
+            p16_off = linked_sw.cmd_desc[2].patch16_mcu_va - ntd_mcu_va;
+            if ((uint64_t)p16_off + (uint64_t)linked_sw.cmd_desc[2].patch_cnt * 16u >
+                (uint64_t)ntd_len)
+                return -EBADMSG;
+            for (p16_i = 0u; p16_i < linked_sw.cmd_desc[2].patch_cnt; p16_i++) {
+                const uint8_t *pe = nb + p16_off + (size_t)p16_i * 16u;
+                uint32_t pt = read_le32_rt(pe + 0x00u);
+                uint32_t psz = read_le32_rt(pe + 0x08u);
+                uint32_t pva = read_le32_rt(pe + 0x0Cu);
+                uint32_t dummy_off = 0u;
+                if ((pt != XRING_NPU_VIP_PATCH16_CHIP_SELECT &&
+                     pt != XRING_NPU_VIP_PATCH16_MULTIVIP_SYNC) ||
+                    psz < 8u ||
+                    !mock_find_dmabuf_mcu_range(m, pva, psz, &dummy_off))
+                    return -EFAULT;
+            }
+        }
+
+        /* Pass 1 over io_patches: validate wire bounds and collect exact tensor byte requirements. */
+        if (linked_sw.io_patch_count == 0u)
+            return -EBADMSG;
+        {
+            if (linked_sw.io_patches_mcu_va < ntd_mcu_va)
+                return -EBADMSG;
+            linked_ip_arr_off = linked_sw.io_patches_mcu_va - ntd_mcu_va;
+            if ((uint64_t)linked_ip_arr_off +
+                (uint64_t)linked_sw.io_patch_count * sizeof(struct xring_npu_iopatch_wire) >
+                (uint64_t)ntd_len)
+                return -EBADMSG;
+            for (ip_i = 0u; ip_i < linked_sw.io_patch_count; ip_i++) {
+                struct xring_npu_iopatch_wire ipw;
+                uint32_t o0, o1, o2, k;
+                uint32_t req_len;
+                memcpy(&ipw, nb + linked_ip_arr_off + (size_t)ip_i * sizeof(ipw), sizeof(ipw));
+                if (ipw.type == XRING_NPU_IOPATCH_TYPE_INPUT) {
+                    if (ipw.index >= in_cnt || ipw.size_align64 == 0u)
+                        return -EBADMSG;
+                    if (ipw.size_align64 > in_req_lens[ipw.index])
+                        in_req_lens[ipw.index] = ipw.size_align64;
+                    req_len = in_req_lens[ipw.index];
+                } else if (ipw.type == XRING_NPU_IOPATCH_TYPE_OUTPUT) {
+                    if (ipw.index >= out_cnt || ipw.size_align64 == 0u)
+                        return -EBADMSG;
+                    if (ipw.size_align64 > out_req_lens[ipw.index])
+                        out_req_lens[ipw.index] = ipw.size_align64;
+                    req_len = out_req_lens[ipw.index];
+                } else {
+                    return -EBADMSG;
+                }
+                if (ipw.count == 0u)
+                    continue;
+                if (ipw.offsets_mcu_va < ntd_mcu_va ||
+                    ipw.src_offsets_mcu_va < ntd_mcu_va ||
+                    ipw.transformed_mcu_va < ntd_mcu_va)
+                    return -EBADMSG;
+                o0 = ipw.offsets_mcu_va - ntd_mcu_va;
+                o1 = ipw.src_offsets_mcu_va - ntd_mcu_va;
+                o2 = ipw.transformed_mcu_va - ntd_mcu_va;
+                if ((uint64_t)o0 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len ||
+                    (uint64_t)o1 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len ||
+                    (uint64_t)o2 + (uint64_t)ipw.count * 4u > (uint64_t)ntd_len)
+                    return -EBADMSG;
+                for (k = 0u; k < ipw.count; k++) {
+                    uint32_t s_off = read_le32_rt(nb + o1 + (size_t)k * 4u);
+                    if (s_off >= req_len)
+                        return -EFAULT;
+                }
+            }
+        }
+    } else {
+        return -EBADMSG;
     }
 
+    /*
+     * Full overflow-safe backing range validation for EVERY input and output tensor
+     * BEFORE mutating Command_Mem or writing any output bytes:
+     *   - EVERY input and output tensor MUST carry an explicit non-zero required byte
+     *     length from io_patch metadata (both Legacy XNCB v1 and Independent linked NTD);
+     *     missing length ALWAYS fails closed with -EBADMSG (never falls back to 1u or
+     *     remaining mapping length).
+     *   - offset <= backing_len && tensor_bytes <= backing_len - offset
+     *   - offset <= eff_map_len && tensor_bytes <= eff_map_len - offset
+     * Any shortfall (e.g. 4096B backing, 8192B mapping, 4032B offset, 128B tensor)
+     * immediately fails closed with -EFAULT.
+     */
+    for (i = 0u; i < in_cnt; i++) {
+        uint32_t need = in_req_lens[i];
+        if (need == 0u)
+            return -EBADMSG;
+        in_dbs[i] = mock_find_dmabuf_vip_range_ex(m, in_das[i], need,
+                                                  &in_offs[i], &in_eff_lens[i]);
+        if (!in_dbs[i] || !in_dbs[i]->backing ||
+            in_offs[i] > in_dbs[i]->size ||
+            need > in_dbs[i]->size - in_offs[i] ||
+            in_offs[i] > in_eff_lens[i] ||
+            need > in_eff_lens[i] - in_offs[i])
+            return -EFAULT;
+        if (in_dbs[i]->sync_end_mapped_cnt == 0u)
+            return -EIO;
+        in_lens[i] = need;
+    }
     for (o = 0u; o < out_cnt; o++) {
-        uint8_t *ob = (uint8_t *)out_dbs[o]->backing;
-        uint32_t olen = out_dbs[o]->size;
+        uint32_t need = out_req_lens[o];
+        if (need == 0u)
+            return -EBADMSG;
+        out_dbs[o] = mock_find_dmabuf_vip_range_ex(m, out_das[o], need,
+                                                   &out_offs[o], &out_eff_lens[o]);
+        if (!out_dbs[o] || !out_dbs[o]->backing ||
+            out_offs[o] > out_dbs[o]->size ||
+            need > out_dbs[o]->size - out_offs[o] ||
+            out_offs[o] > out_eff_lens[o] ||
+            need > out_eff_lens[o] - out_offs[o])
+            return -EFAULT;
+    }
+
+    /* Pass 2 over linked NTD io_patches: apply live PatchIO relocations into Command_Mem. */
+    if (is_linked_ntd && linked_sw.io_patch_count > 0u) {
+        uint32_t ip_i;
+        for (ip_i = 0u; ip_i < linked_sw.io_patch_count; ip_i++) {
+            struct xring_npu_iopatch_wire ipw;
+            uint32_t o0, o1, o2, k;
+            uint32_t base_da;
+            memcpy(&ipw, nb + linked_ip_arr_off + (size_t)ip_i * sizeof(ipw), sizeof(ipw));
+            base_da = (ipw.type == XRING_NPU_IOPATCH_TYPE_INPUT)
+                          ? in_das[ipw.index]
+                          : out_das[ipw.index];
+            if (ipw.count == 0u)
+                continue;
+            o0 = ipw.offsets_mcu_va - ntd_mcu_va;
+            o1 = ipw.src_offsets_mcu_va - ntd_mcu_va;
+            o2 = ipw.transformed_mcu_va - ntd_mcu_va;
+            for (k = 0u; k < ipw.count; k++) {
+                uint32_t t_va = read_le32_rt(nb + o0 + (size_t)k * 4u);
+                uint32_t s_off = read_le32_rt(nb + o1 + (size_t)k * 4u);
+                uint32_t xform = read_le32_rt(nb + o2 + (size_t)k * 4u);
+                uint32_t w_off = 0u;
+                struct xring_npu_mock_dmabuf *tdb =
+                    mock_find_dmabuf_mcu_range(m, t_va, 4u, &w_off);
+                uint8_t *wp;
+                uint32_t orig_w, patched_w;
+                if (!tdb || xform > 1u ||
+                    (uint64_t)base_da + (uint64_t)s_off > UINT32_MAX)
+                    return -EFAULT;
+                wp = (uint8_t *)tdb->backing + w_off;
+                orig_w = read_le32_rt(wp);
+                patched_w = xring_npu_vip_apply_patch_word(
+                    orig_w, base_da + s_off, xform);
+                write_le32_rt(wp, patched_w);
+            }
+        }
+    }
+
+    /* Precompute deterministic per-input tensor fold over validated [0..in_lens[i]-1] only. */
+    for (i = 0u; i < in_cnt; i++) {
+        const uint8_t *ib = (const uint8_t *)in_dbs[i]->backing + in_offs[i];
+        uint8_t fold = 0u;
+        uint32_t b;
+        for (b = 0u; b < in_lens[i]; b++)
+            fold ^= ib[b];
+        in_folds[i] = fold;
+    }
+
+    /* Write exact validated output tensor span with zero silent truncation and zero input wraparound. */
+    for (o = 0u; o < out_cnt; o++) {
+        uint8_t *ob = (uint8_t *)out_dbs[o]->backing + out_offs[o];
+        uint32_t olen = out_req_lens[o];
         uint32_t b;
         uint8_t out_salt = (uint8_t)((o * 31u + 0x5Au) ^ cmd_tag);
         for (b = 0u; b < olen; b++) {
             uint8_t acc = out_salt;
             for (i = 0u; i < in_cnt; i++) {
-                const uint8_t *ib = (const uint8_t *)in_dbs[i]->backing;
-                acc ^= ib[b % in_dbs[i]->size];
+                const uint8_t *ib = (const uint8_t *)in_dbs[i]->backing + in_offs[i];
+                acc ^= (b < in_lens[i]) ? ib[b] : in_folds[i];
             }
             ob[b] = acc;
         }
@@ -2112,6 +2558,8 @@ static int64_t mock_write(void *ctx, int fd, const void *buf, size_t len)
             memcpy(&h, buf, sizeof(h));
             if (m->inject_rpmsg_fail_cmd != 0u && h.cmd == m->inject_rpmsg_fail_cmd) {
                 rc = -EIO;
+            } else if (m->inject_short_write_cmd != 0u && h.cmd == m->inject_short_write_cmd) {
+                rc = (len > 1u) ? (int64_t)(len / 2u) : 0;
             } else {
                 memset(&rsp, 0, sizeof(rsp));
                 rsp.header = h;
@@ -2178,11 +2626,22 @@ static int64_t mock_write(void *ctx, int fd, const void *buf, size_t len)
                             fw_st = mock_validate_ntd_dmabuf(m, treq.ntd_mcu_va, treq.ntd_len);
                         }
                         if (fw_st == 0) {
+                            int tslot = -1;
+                            uint32_t ti;
                             tid = m->inject_zero_ids ? 0u : next_nonzero_handle(&m->next_task_id);
-                            if (!mock_id_table_add(m->active_task_ids, m->active_task_used,
-                                                   XRING_NPU_MOCK_MAX_RPMSG_STREAMS, tid))
+                            for (ti = 0u; ti < XRING_NPU_MOCK_MAX_RPMSG_STREAMS; ti++) {
+                                if (!m->active_task_used[ti]) {
+                                    tslot = (int)ti;
+                                    break;
+                                }
+                            }
+                            if (tslot < 0)
                                 fw_st = -ENOSPC;
                             else {
+                                m->active_task_used[tslot] = true;
+                                m->active_task_ids[tslot] = tid;
+                                m->active_task_ntd_va[tslot] = treq.ntd_mcu_va;
+                                m->active_task_ntd_len[tslot] = treq.ntd_len;
                                 m->last_task_id = tid;
                                 m->last_ntd_mcu_va = treq.ntd_mcu_va;
                                 m->last_ntd_len = treq.ntd_len;
@@ -2223,9 +2682,21 @@ static int64_t mock_write(void *ctx, int fd, const void *buf, size_t len)
                             if (fw_st == 0)
                                 fw_st = -EINVAL;
                         } else if (fw_st == 0 && lreq.patch_io_flag != 0u) {
+                            uint32_t task_ntd_va = m->last_ntd_mcu_va;
+                            uint32_t task_ntd_len = m->last_ntd_len;
+                            uint32_t ti;
+                            for (ti = 0u; ti < XRING_NPU_MOCK_MAX_RPMSG_STREAMS; ti++) {
+                                if (m->active_task_used[ti] &&
+                                    m->active_task_ids[ti] == lreq.task_id) {
+                                    task_ntd_va = m->active_task_ntd_va[ti];
+                                    task_ntd_len = m->active_task_ntd_len[ti];
+                                    break;
+                                }
+                            }
                             m->last_patchio_va = lreq.vtd_patchio_va;
                             m->last_patchio_len = lreq.vtd_patchio_len;
-                            fw_st = mock_exec_patchio_transform(m, lreq.vtd_patchio_va,
+                            fw_st = mock_exec_patchio_transform(m, task_ntd_va, task_ntd_len,
+                                                                lreq.vtd_patchio_va,
                                                                 lreq.vtd_patchio_len);
                         }
                         rsp.status = fw_st;
@@ -2243,9 +2714,18 @@ static int64_t mock_write(void *ctx, int fd, const void *buf, size_t len)
                         rc = -EINVAL;
                     } else {
                         struct xring_npu_rpmsg_cancel_task_req creq;
+                        uint32_t ti;
                         memcpy(&creq, buf, sizeof(creq));
-                        (void)mock_id_table_del(m->active_task_ids, m->active_task_used,
-                                                XRING_NPU_MOCK_MAX_RPMSG_STREAMS, creq.task_id);
+                        for (ti = 0u; ti < XRING_NPU_MOCK_MAX_RPMSG_STREAMS; ti++) {
+                            if (m->active_task_used[ti] &&
+                                m->active_task_ids[ti] == creq.task_id) {
+                                m->active_task_used[ti] = false;
+                                m->active_task_ids[ti] = 0u;
+                                m->active_task_ntd_va[ti] = 0u;
+                                m->active_task_ntd_len[ti] = 0u;
+                                break;
+                            }
+                        }
                         rsp.status = fw_st;
                         memcpy(ep->rx_buf, &rsp, sizeof(rsp));
                         ep->rx_len = (uint32_t)sizeof(rsp);
@@ -2334,14 +2814,20 @@ static int64_t mock_write(void *ctx, int fd, const void *buf, size_t len)
                             (rreq.payload[1] & 3u) != 0u) {
                             fw_st = -EINVAL;
                         } else if (fw_st == 0) {
-                            rdb = mock_find_dmabuf_mcu_va(m, rreq.payload[0]);
-                            if (!rdb || !rdb->backing || rdb->sync_end_mapped_cnt == 0u ||
-                                rreq.payload[1] > rdb->size)
+                            uint32_t rel_off = 0u, rel_eff = 0u;
+                            rdb = mock_find_dmabuf_mcu_range_ex(
+                                m, rreq.payload[0], rreq.payload[1], &rel_off, &rel_eff);
+                            if (!rdb || !rdb->backing || rel_off != 0u ||
+                                rdb->sync_end_mapped_cnt == 0u ||
+                                rreq.payload[1] > rdb->size ||
+                                rreq.payload[1] > rel_eff)
                                 fw_st = -EINVAL;
                         }
                         if (fw_st == 0) {
                             memset(m->active_stream_ids, 0, sizeof(m->active_stream_ids));
                             memset(m->active_task_ids, 0, sizeof(m->active_task_ids));
+                            memset(m->active_task_ntd_va, 0, sizeof(m->active_task_ntd_va));
+                            memset(m->active_task_ntd_len, 0, sizeof(m->active_task_ntd_len));
                             memset(m->active_stream_used, 0, sizeof(m->active_stream_used));
                             memset(m->active_task_used, 0, sizeof(m->active_task_used));
                         }
@@ -2459,6 +2945,31 @@ static int mock_munmap(void *ctx, void *addr, size_t len)
     return 0;
 }
 
+static int mock_backing_id(void *ctx, int fd, uint64_t *out_dev, uint64_t *out_ino)
+{
+    struct xring_npu_mock_dev *m = (struct xring_npu_mock_dev *)ctx;
+    struct xring_npu_mock_dmabuf *db;
+    struct stat st;
+
+    if (!m || fd < 0 || !out_dev || !out_ino)
+        return -EINVAL;
+    pthread_mutex_lock(&m->lock);
+    db = mock_find_dmabuf_fd(m, (int32_t)fd);
+    if (db && db->backing_id != 0u) {
+        *out_dev = UINT64_C(0x4D4F434B44424944);
+        *out_ino = db->backing_id;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+    if (fstat(fd, &st) == 0) {
+        *out_dev = (uint64_t)st.st_dev;
+        *out_ino = (uint64_t)st.st_ino;
+        return 0;
+    }
+    return -ENOENT;
+}
+
 static uint64_t mock_now_ms(void *ctx)
 {
     struct xring_npu_mock_dev *m = (struct xring_npu_mock_dev *)ctx;
@@ -2506,14 +3017,19 @@ XRING_NPU_API int xring_npu_mock_dev_init(struct xring_npu_mock_dev *mock)
 
 XRING_NPU_API void xring_npu_mock_dev_destroy(struct xring_npu_mock_dev *mock)
 {
-    uint32_t i;
+    uint32_t i, j;
 
     if (!mock || !mock->initialized)
         return;
     pthread_mutex_lock(&mock->lock);
     for (i = 0u; i < XRING_NPU_MOCK_MAX_DMABUFS; i++) {
-        if (mock->dmabufs[i].backing) {
-            free(mock->dmabufs[i].backing);
+        void *p = mock->dmabufs[i].backing;
+        if (p) {
+            for (j = i + 1u; j < XRING_NPU_MOCK_MAX_DMABUFS; j++) {
+                if (mock->dmabufs[j].backing == p)
+                    mock->dmabufs[j].backing = NULL;
+            }
+            free(p);
             mock->dmabufs[i].backing = NULL;
         }
     }
@@ -2538,6 +3054,7 @@ XRING_NPU_API void xring_npu_mock_dev_ops(struct xring_npu_mock_dev *mock,
     out_ops->sleep_us_fn = mock_sleep_us;
     out_ops->mmap_fn = mock_mmap;
     out_ops->munmap_fn = mock_munmap;
+    out_ops->backing_id_fn = mock_backing_id;
 }
 
 XRING_NPU_API void xring_npu_mock_dev_advance_ms(struct xring_npu_mock_dev *mock,
@@ -2551,6 +3068,46 @@ XRING_NPU_API void xring_npu_mock_dev_advance_ms(struct xring_npu_mock_dev *mock
     else
         mock->clock_ms += delta_ms;
     pthread_mutex_unlock(&mock->lock);
+}
+
+XRING_NPU_API int xring_npu_mock_dev_dup_dmabuf(struct xring_npu_mock_dev *mock,
+                                                int32_t src_fd,
+                                                int32_t *out_dup_fd)
+{
+    struct xring_npu_mock_dmabuf *src;
+    int free_i = -1;
+    uint32_t i;
+
+    if (!mock || !mock->initialized || !out_dup_fd || src_fd < 0)
+        return -EINVAL;
+    *out_dup_fd = -1;
+
+    pthread_mutex_lock(&mock->lock);
+    src = mock_find_dmabuf_fd(mock, src_fd);
+    if (!src) {
+        pthread_mutex_unlock(&mock->lock);
+        return -EBADF;
+    }
+    for (i = 0u; i < XRING_NPU_MOCK_MAX_DMABUFS; i++) {
+        if (!mock->dmabufs[i].active) {
+            free_i = (int)i;
+            break;
+        }
+    }
+    if (free_i < 0) {
+        pthread_mutex_unlock(&mock->lock);
+        return -ENOMEM;
+    }
+    memset(&mock->dmabufs[free_i], 0, sizeof(mock->dmabufs[free_i]));
+    mock->dmabufs[free_i].active = true;
+    mock->dmabufs[free_i].fd = (int32_t)(MOCK_FD_DMABUF_BASE + free_i);
+    mock->dmabufs[free_i].size = src->size;
+    mock->dmabufs[free_i].backing_id = src->backing_id;
+    mock->dmabufs[free_i].backing = src->backing;
+    mock->open_fd_count++;
+    *out_dup_fd = mock->dmabufs[free_i].fd;
+    pthread_mutex_unlock(&mock->lock);
+    return 0;
 }
 
 /* ---------------- Session internals (caller holds sess->lock) ---------------- */
@@ -2709,7 +3266,7 @@ static int ensure_powered_locked(struct xring_npu_session *s)
             if (fd != -ENODEV && fd != -EAGAIN)
                 break;
             if (attempt < s->rpmsg_retry_max) {
-                s->rpmsg_retry_count++;
+                atomic_fetch_add(&s->rpmsg_retry_count, 1u);
                 if (s->ops.sleep_us_fn && s->rpmsg_retry_delay_us > 0u)
                     s->ops.sleep_us_fn(s->ops.user_ctx, s->rpmsg_retry_delay_us);
             }
@@ -2754,7 +3311,7 @@ static struct npu_buf_slot *find_buf_locked(struct xring_npu_session *s, uint32_
 {
     uint32_t i;
 
-    if (handle == 0u)
+    if (handle == 0u || (uint16_t)(handle >> 16) != s->handle_tag)
         return NULL;
     for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
         if (s->bufs[i].active && s->bufs[i].info.handle == handle)
@@ -2767,7 +3324,7 @@ static struct npu_model_slot *find_model_locked(struct xring_npu_session *s, uin
 {
     uint32_t i;
 
-    if (handle == 0u)
+    if (handle == 0u || (uint16_t)(handle >> 16) != s->handle_tag)
         return NULL;
     for (i = 0u; i < XRING_NPU_MAX_MODELS; i++) {
         if (s->models[i].active && s->models[i].handle == handle)
@@ -2780,7 +3337,7 @@ static struct npu_job_slot *find_job_locked(struct xring_npu_session *s, uint32_
 {
     uint32_t i;
 
-    if (job_id == 0u)
+    if (job_id == 0u || (uint16_t)(job_id >> 16) != s->handle_tag)
         return NULL;
     for (i = 0u; i < XRING_NPU_MAX_JOBS; i++) {
         if (s->jobs[i].active && s->jobs[i].info.job_id == job_id)
@@ -2794,8 +3351,19 @@ static bool bindings_overlap(const struct npu_buf_slot *sa,
                              const struct npu_buf_slot *sb,
                              const struct xring_npu_tensor_binding *bb)
 {
+    bool same_backing = false;
+
     if (sa->info.handle == sb->info.handle ||
         (sa->info.buf_type == sb->info.buf_type && sa->info.fd == sb->info.fd)) {
+        same_backing = true;
+    } else if (sa->info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_DMA &&
+               sb->info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_DMA &&
+               sa->has_backing_id && sb->has_backing_id &&
+               sa->backing_dev == sb->backing_dev &&
+               sa->backing_ino == sb->backing_ino) {
+        same_backing = true;
+    }
+    if (same_backing) {
         if (xring_npu_ranges_overlap_u64(ba->offset, ba->length, bb->offset, bb->length))
             return true;
     }
@@ -2837,9 +3405,30 @@ static void release_job_refs_locked(struct xring_npu_session *s, struct npu_job_
         s->idle_since_ms = sess_now_ms(s);
 }
 
+static int dmabuf_free_locked(struct xring_npu_session *sess,
+                              struct xring_npu_dmabuf *buf);
+
+static int session_taint_error_locked(const struct xring_npu_session *s)
+{
+    if (!s || !s->tainted)
+        return 0;
+    return (s->taint_err < 0) ? s->taint_err : -EIO;
+}
+
+static void slot_init_empty(struct npu_buf_slot *slot)
+{
+    memset(slot, 0, sizeof(*slot));
+    slot->quarantined_db.fd = -1;
+    slot->quarantined_dup_fd = -1;
+}
+
 static int unmap_slot_locked(struct xring_npu_session *s, struct npu_buf_slot *slot)
 {
     struct xring_npu_hpc_rpmsg_mem_info mi;
+    bool was_quarantined;
+    bool had_qdb;
+    struct xring_npu_dmabuf qdb;
+    int32_t qdup;
     int rc = 0;
 
     if (slot->info.refcount > 0u)
@@ -2853,10 +3442,25 @@ static int unmap_slot_locked(struct xring_npu_session *s, struct npu_buf_slot *s
         mi.idr = slot->info.heap_idr;
         rc = s->ops.ioctl_fn(s->ops.user_ctx, s->rpmsg_fd,
                              XRING_NPU_IOC_HDEV_DMA_BUFF_UNMAP, &mi);
+        if (rc < 0) {
+            /*
+             * P1-16: NEVER clear the local slot, decrement memmap shadow, or release
+             * the backing fd when hardware UNMAP fails; quarantine the slot and taint
+             * the session to prevent fd-reuse -EEXIST collisions or double-free.
+             */
+            if (!slot->quarantined) {
+                slot->quarantined = true;
+                s->quarantined_buffers++;
+            }
+            slot->unmap_err = rc;
+            if (!s->tainted) {
+                s->tainted = true;
+                s->taint_err = rc;
+            }
+            return rc;
+        }
         if (s->kernel_if_memmap_shadow > 0u)
             s->kernel_if_memmap_shadow--;
-        if (rc < 0)
-            return rc;
     }
 
     if (slot->info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_OCM) {
@@ -2874,12 +3478,100 @@ static int unmap_slot_locked(struct xring_npu_session *s, struct npu_buf_slot *s
         }
     }
 
-    memset(slot, 0, sizeof(*slot));
+    was_quarantined = slot->quarantined;
+    had_qdb = slot->owns_quarantined_db;
+    qdb = slot->quarantined_db;
+    qdup = slot->quarantined_dup_fd;
+
+    slot_init_empty(slot);
     if (s->active_buffers > 0u)
         s->active_buffers--;
+    if (was_quarantined) {
+        if (s->quarantined_buffers > 0u)
+            s->quarantined_buffers--;
+        if (s->quarantined_buffers == 0u) {
+            s->tainted = false;
+            s->taint_err = 0;
+        }
+    }
+
+    /* Slot is unmapped and removed; now safely release any quarantined backing. */
+    if (had_qdb && qdb.fd >= 0) {
+        uint32_t j;
+        bool transferred = false;
+        for (j = 0u; j < XRING_NPU_MAX_BUF_SLOTS; j++) {
+            if (s->bufs[j].active &&
+                s->bufs[j].info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_DMA &&
+                s->bufs[j].info.fd == qdb.fd && !s->bufs[j].owns_quarantined_db) {
+                s->bufs[j].owns_quarantined_db = true;
+                s->bufs[j].quarantined_db = qdb;
+                transferred = true;
+                break;
+            }
+        }
+        if (!transferred)
+            (void)dmabuf_free_locked(s, &qdb);
+    }
+    if (qdup >= 0) {
+        uint32_t j;
+        bool transferred = false;
+        for (j = 0u; j < XRING_NPU_MAX_BUF_SLOTS; j++) {
+            if (s->bufs[j].active &&
+                s->bufs[j].info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_DMA &&
+                s->bufs[j].info.fd == qdup && s->bufs[j].quarantined_dup_fd < 0) {
+                s->bufs[j].quarantined_dup_fd = qdup;
+                transferred = true;
+                break;
+            }
+        }
+        if (!transferred)
+            (void)close(qdup);
+    }
+
     if (s->active_buffers == 0u && s->active_models == 0u && s->inflight_jobs == 0u)
         s->idle_since_ms = sess_now_ms(s);
     return 0;
+}
+
+static void adopt_quarantined_backing_locked(struct npu_buf_slot *slot,
+                                             struct xring_npu_dmabuf *opt_db,
+                                             int32_t *opt_dup_fd)
+{
+    if (!slot || !slot->active || !slot->quarantined)
+        return;
+    if (opt_db && opt_db->fd >= 0 && !slot->owns_quarantined_db) {
+        slot->owns_quarantined_db = true;
+        slot->quarantined_db = *opt_db;
+        memset(opt_db, 0, sizeof(*opt_db));
+        opt_db->fd = -1;
+    }
+    if (opt_dup_fd && *opt_dup_fd >= 0 && slot->quarantined_dup_fd < 0) {
+        slot->quarantined_dup_fd = *opt_dup_fd;
+        *opt_dup_fd = -1;
+    }
+}
+
+static int unmap_and_release_dmabuf_locked(struct xring_npu_session *sess,
+                                           uint32_t *map_handle,
+                                           struct xring_npu_dmabuf *db)
+{
+    int rc = 0;
+
+    if (map_handle && *map_handle != 0u) {
+        struct npu_buf_slot *sl = find_buf_locked(sess, *map_handle);
+        if (sl) {
+            rc = unmap_slot_locked(sess, sl);
+            if (rc != 0) {
+                adopt_quarantined_backing_locked(sl, db, NULL);
+                *map_handle = 0u;
+                return rc;
+            }
+        }
+        *map_handle = 0u;
+    }
+    if (db && db->fd >= 0)
+        rc = dmabuf_free_locked(sess, db);
+    return rc;
 }
 
 static bool has_active_fd_size_locked(const struct xring_npu_session *s,
@@ -2910,6 +3602,15 @@ static bool has_active_ocm_id_locked(const struct xring_npu_session *s, int32_t 
     return false;
 }
 
+static uint32_t next_tagged_handle(uint16_t tag, uint32_t *seq)
+{
+    uint32_t lo = (*seq + 1u) & 0xFFFFu;
+    if (lo == 0u)
+        lo = 1u;
+    *seq = lo;
+    return ((uint32_t)tag << 16) | lo;
+}
+
 static uint32_t alloc_unique_handle_locked(struct xring_npu_session *s)
 {
     uint32_t attempts = XRING_NPU_MAX_BUF_SLOTS + XRING_NPU_MAX_MODELS +
@@ -2917,13 +3618,36 @@ static uint32_t alloc_unique_handle_locked(struct xring_npu_session *s)
     uint32_t k;
 
     for (k = 0u; k < attempts; k++) {
-        uint32_t h = next_nonzero_handle(&s->next_handle);
+        uint32_t h = next_tagged_handle(s->handle_tag, &s->next_handle);
         if (!find_buf_locked(s, h) &&
             !find_model_locked(s, h) &&
             !find_job_locked(s, h))
             return h;
     }
-    return next_nonzero_handle(&s->next_handle);
+    return next_tagged_handle(s->handle_tag, &s->next_handle);
+}
+
+static void pin_buf_handle_locked(struct xring_npu_session *s, uint32_t handle, int delta)
+{
+    struct npu_buf_slot *sl;
+
+    if (handle == 0u)
+        return;
+    sl = find_buf_locked(s, handle);
+    if (!sl)
+        return;
+    if (delta > 0)
+        sl->info.refcount++;
+    else if (delta < 0 && sl->info.refcount > 0u)
+        sl->info.refcount--;
+}
+
+static void hw_op_release_locked(struct xring_npu_session *s)
+{
+    if (s->active_hw_ops > 0u)
+        s->active_hw_ops--;
+    if (s->active_hw_ops == 0u)
+        pthread_cond_broadcast(&s->hw_drain_cond);
 }
 
 /* ---------------- Public Session / Buffer / Model / Job API ---------------- */
@@ -2956,19 +3680,37 @@ XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *c
         free(s);
         return -rc;
     }
+    rc = pthread_mutex_init(&s->ctrl_io_lock, NULL);
+    if (rc != 0) {
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return -rc;
+    }
+    rc = pthread_cond_init(&s->hw_drain_cond, NULL);
+    if (rc != 0) {
+        pthread_mutex_destroy(&s->ctrl_io_lock);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return -rc;
+    }
 
+    s->session_id = (uint64_t)atomic_fetch_add(&g_npu_session_seq, 1u) + 1u;
+    s->handle_tag = 0u;
     s->cdev_fd = -1;
     s->rpmsg_fd = -1;
     s->heap_fd = -1;
     s->ocm_fd = -1;
     s->qos_min_fd = -1;
     s->next_handle = 0u;
-    s->next_msg_id = 0u;
+    atomic_init(&s->next_msg_id, 0u);
+    atomic_init(&s->rpmsg_retry_count, 0u);
+    atomic_init(&s->rpmsg_read_timeout_ms, XRING_NPU_RPMSG_WAIT_TIMEOUT_MS);
 
     if (cfg && cfg->ops) {
         s->ops = *cfg->ops;
         s->is_custom_ops = true;
     } else {
+        s->ops.user_ctx = s;
         s->ops.open_fn = posix_open_chr;
         s->ops.close_fn = posix_close_chr;
         s->ops.ioctl_fn = posix_ioctl_chr;
@@ -2978,12 +3720,21 @@ XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *c
         s->ops.sleep_us_fn = posix_sleep_us;
         s->ops.mmap_fn = posix_mmap_dmabuf;
         s->ops.munmap_fn = posix_munmap_dmabuf;
+        s->ops.backing_id_fn = posix_backing_id;
         s->is_custom_ops = false;
+    }
+
+    {
+        uint32_t bi;
+        for (bi = 0u; bi < XRING_NPU_MAX_BUF_SLOTS; bi++)
+            slot_init_empty(&s->bufs[bi]);
     }
 
     if (cfg && cfg->dev_root && cfg->dev_root[0] != '\0')
         dev_root = cfg->dev_root;
     if (strnlen(dev_root, sizeof(s->dev_root)) >= sizeof(s->dev_root)) {
+        pthread_cond_destroy(&s->hw_drain_cond);
+        pthread_mutex_destroy(&s->ctrl_io_lock);
         pthread_mutex_destroy(&s->lock);
         free(s);
         return -ENAMETOOLONG;
@@ -2993,6 +3744,8 @@ XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *c
     if (cfg && cfg->sysfs_devfreq_dir && cfg->sysfs_devfreq_dir[0] != '\0') {
         if (strnlen(cfg->sysfs_devfreq_dir, sizeof(s->sysfs_devfreq_dir)) >=
             sizeof(s->sysfs_devfreq_dir)) {
+            pthread_cond_destroy(&s->hw_drain_cond);
+            pthread_mutex_destroy(&s->ctrl_io_lock);
             pthread_mutex_destroy(&s->lock);
             free(s);
             return -ENAMETOOLONG;
@@ -3012,6 +3765,15 @@ XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *c
                               ? cfg->vip_sram_limit_bytes : XRING_NPU_VIP_SRAM_TOTAL_BYTES;
     s->idle_since_ms = sess_now_ms(s);
 
+    rc = npu_alloc_handle_tag(&s->handle_tag);
+    if (rc != 0) {
+        pthread_cond_destroy(&s->hw_drain_cond);
+        pthread_mutex_destroy(&s->ctrl_io_lock);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return rc;
+    }
+
     *out_sess = s;
     return 0;
 }
@@ -3019,31 +3781,29 @@ XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *c
 XRING_NPU_API int xring_npu_session_destroy(struct xring_npu_session *sess)
 {
     uint32_t i;
+    uint16_t release_tag = 0u;
 
     if (!sess)
         return -EINVAL;
 
     pthread_mutex_lock(&sess->lock);
+    release_tag = sess->handle_tag;
+    sess->closing = true;
+    while (sess->active_hw_ops > 0u)
+        pthread_cond_wait(&sess->hw_drain_cond, &sess->lock);
 
-    /* Cancel any queued jobs cleanly and release their references (single coalesced IPC). */
-    {
-        bool any_cancelled = false;
-        for (i = 0u; i < XRING_NPU_MAX_JOBS; i++) {
-            if (sess->jobs[i].active && sess->jobs[i].info.state == XRING_NPU_JOB_QUEUED) {
-                release_job_refs_locked(sess, &sess->jobs[i]);
-                sess->jobs[i].info.state = XRING_NPU_JOB_CANCELLED;
-                sess->jobs_cancelled++;
-                any_cancelled = true;
-            }
-            memset(&sess->jobs[i], 0, sizeof(sess->jobs[i]));
+    /*
+     * P1-18: cancel any remaining unsubmitted QUEUED jobs purely locally;
+     * NEVER broadcast process/PID-wide CANCEL_PID to other tasks in the process.
+     */
+    for (i = 0u; i < XRING_NPU_MAX_JOBS; i++) {
+        if (sess->jobs[i].active && sess->jobs[i].info.state == XRING_NPU_JOB_QUEUED) {
+            release_job_refs_locked(sess, &sess->jobs[i]);
+            sess->jobs[i].info.state = XRING_NPU_JOB_CANCELLED;
+            sess->jobs[i].info.status_err = -ECANCELED;
+            sess->jobs_cancelled++;
         }
-        if (any_cancelled && sess->rpmsg_fd >= 0 && sess->powered_on) {
-            struct xring_npu_cancel_all_stream_msg cmsg;
-            uint32_t pid = (uint32_t)getpid();
-            xring_npu_cancel_msg_init(&cmsg, pid, pid, pid);
-            (void)sess->ops.write_fn(sess->ops.user_ctx, sess->rpmsg_fd,
-                                     &cmsg, sizeof(cmsg));
-        }
+        memset(&sess->jobs[i], 0, sizeof(sess->jobs[i]));
     }
 
     /* Unmap all mapped DMA-BUF / OCM slots. */
@@ -3055,17 +3815,34 @@ XRING_NPU_API int xring_npu_session_destroy(struct xring_npu_session *sess)
     }
 
     /* Unload all models and release VIP-SRAM accounting. */
-    for (i = 0u; i < XRING_NPU_MAX_MODELS; i++)
+    for (i = 0u; i < XRING_NPU_MAX_MODELS; i++) {
+        free(sess->models[i].nbg_copy);
         memset(&sess->models[i], 0, sizeof(sess->models[i]));
+    }
     sess->active_models = 0u;
     sess->vip_sram_used_bytes = 0u;
 
     /* Zero frequency QoS vote, mark rpmsg fd closed, close all device fds. */
     power_down_hw_locked(sess);
 
+    /*
+     * P1-16: rpmsg_fd is now closed (kernel hpc_rpmsg release has torn down all
+     * remaining mappings on this session). Safely release any quarantined slots
+     * and their adopted backings with zero fd/memory leaks.
+     */
+    for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
+        if (sess->bufs[i].active) {
+            sess->bufs[i].info.refcount = 0u;
+            (void)unmap_slot_locked(sess, &sess->bufs[i]);
+        }
+    }
+
     pthread_mutex_unlock(&sess->lock);
+    pthread_cond_destroy(&sess->hw_drain_cond);
+    pthread_mutex_destroy(&sess->ctrl_io_lock);
     pthread_mutex_destroy(&sess->lock);
     free(sess);
+    npu_release_handle_tag(release_tag);
     return 0;
 }
 
@@ -3095,7 +3872,8 @@ XRING_NPU_API int xring_npu_session_release_idle(struct xring_npu_session *sess,
         return -EINVAL;
 
     pthread_mutex_lock(&sess->lock);
-    if (sess->inflight_jobs > 0u || sess->active_buffers > 0u || sess->active_models > 0u) {
+    if (sess->inflight_jobs > 0u || sess->active_buffers > 0u ||
+        sess->active_models > 0u || sess->active_hw_ops > 0u) {
         pthread_mutex_unlock(&sess->lock);
         return -EBUSY;
     }
@@ -3187,12 +3965,14 @@ XRING_NPU_API int xring_npu_session_probe_info(struct xring_npu_session *sess,
     info.active_buffers = sess->active_buffers;
     info.active_models = sess->active_models;
     info.inflight_jobs = sess->inflight_jobs;
-    info.rpmsg_retry_count = sess->rpmsg_retry_count;
+    info.rpmsg_retry_count = (uint32_t)atomic_load(&sess->rpmsg_retry_count);
     info.kernel_if_memmap_shadow = sess->kernel_if_memmap_shadow;
     info.idle_since_ms = sess->idle_since_ms;
     info.jobs_completed = sess->jobs_completed;
     info.jobs_cancelled = sess->jobs_cancelled;
     info.jobs_rejected_overlap = sess->jobs_rejected_overlap;
+    info.sync_rollback_errors = sess->sync_rollback_errors;
+    info.last_sync_rollback_err = sess->last_sync_rollback_err;
 
     if (sess->sysfs_devfreq_dir[0] != '\0') {
         (void)xring_npu_read_sysfs_devfreq(sess->sysfs_devfreq_dir,
@@ -3206,19 +3986,70 @@ XRING_NPU_API int xring_npu_session_probe_info(struct xring_npu_session *sess,
     return 0;
 }
 
-static int buf_map_dmabuf_locked(struct xring_npu_session *sess,
-                                 int32_t dmabuf_fd,
-                                 uint32_t size,
-                                 uint32_t map_flags,
-                                 uint32_t iommu_prot,
-                                 bool guard_4k,
-                                 struct xring_npu_buf_info *out_info)
+XRING_NPU_API int xring_npu_session_get_taint(struct xring_npu_session *sess,
+                                              bool *out_tainted,
+                                              int32_t *out_taint_err,
+                                              uint32_t *out_quarantined_buffers)
+{
+    if (!sess)
+        return -EINVAL;
+    pthread_mutex_lock(&sess->lock);
+    if (out_tainted)
+        *out_tainted = sess->tainted;
+    if (out_taint_err)
+        *out_taint_err = sess->taint_err;
+    if (out_quarantined_buffers)
+        *out_quarantined_buffers = sess->quarantined_buffers;
+    pthread_mutex_unlock(&sess->lock);
+    return 0;
+}
+
+XRING_NPU_API uint64_t xring_npu_session_id(const struct xring_npu_session *sess)
+{
+    return sess ? sess->session_id : 0u;
+}
+
+XRING_NPU_API bool xring_npu_session_is_mock(const struct xring_npu_session *sess)
+{
+    return sess ? sess->is_custom_ops : false;
+}
+
+XRING_NPU_API int xring_npu_session_set_read_timeout_ms(struct xring_npu_session *sess,
+                                                        uint32_t timeout_ms)
+{
+    if (!sess || timeout_ms == 0u)
+        return -EINVAL;
+    atomic_store(&sess->rpmsg_read_timeout_ms, timeout_ms);
+    return 0;
+}
+
+static int buf_map_dmabuf_ex_locked(struct xring_npu_session *sess,
+                                    int32_t dmabuf_fd,
+                                    uint32_t size,
+                                    uint32_t map_flags,
+                                    uint32_t iommu_prot,
+                                    bool guard_4k,
+                                    struct xring_npu_dmabuf *opt_owned_dmabuf,
+                                    int32_t *opt_owned_dup_fd,
+                                    struct xring_npu_buf_info *out_info,
+                                    bool *opt_quarantined)
 {
     struct xring_npu_hpc_rpmsg_mem_info mi;
     int free_i = -1;
     uint32_t i;
+    bool has_bid = false;
+    uint64_t bdev = 0u;
+    uint64_t bino = 0u;
     int rc;
 
+    if (opt_quarantined)
+        *opt_quarantined = false;
+    memset(out_info, 0, sizeof(*out_info));
+
+    if (sess->closing)
+        return -ENODEV;
+    if (sess->tainted)
+        return session_taint_error_locked(sess);
     if ((map_flags & (XRING_NPU_MAP_FLAG_MCU | XRING_NPU_MAP_FLAG_NPU)) == 0u)
         return -EINVAL;
     if (has_active_fd_size_locked(sess, dmabuf_fd, size))
@@ -3231,6 +4062,15 @@ static int buf_map_dmabuf_locked(struct xring_npu_session *sess,
     }
     if (free_i < 0)
         return -ENOSPC;
+
+    if (sess->ops.backing_id_fn) {
+        int brc = sess->ops.backing_id_fn(sess->ops.user_ctx, dmabuf_fd, &bdev, &bino);
+        if (brc == 0) {
+            has_bid = true;
+        } else if (!sess->is_custom_ops) {
+            return brc;
+        }
+    }
 
     rc = ensure_powered_locked(sess);
     if (rc != 0)
@@ -3258,17 +4098,17 @@ static int buf_map_dmabuf_locked(struct xring_npu_session *sess,
     sess->kernel_if_memmap_shadow++;
     if (rc < 0)
         return (mi.heap_status != 0) ? -ENOMEM : rc;
-    if (((map_flags & XRING_NPU_MAP_FLAG_NPU) != 0u && mi.vip.da == 0u) ||
-        ((map_flags & XRING_NPU_MAP_FLAG_MCU) != 0u && mi.mcu.da == 0u)) {
-        (void)sess->ops.ioctl_fn(sess->ops.user_ctx, sess->rpmsg_fd,
-                                 XRING_NPU_IOC_HDEV_DMA_BUFF_UNMAP, &mi);
-        if (sess->kernel_if_memmap_shadow > 0u)
-            sess->kernel_if_memmap_shadow--;
-        return -EBADMSG;
-    }
 
-    memset(&sess->bufs[free_i], 0, sizeof(sess->bufs[free_i]));
+    /*
+     * P1-16 (B3): Hardware MAP ioctl succeeded; register the active tracking slot
+     * IMMEDIATELY before validating returned device addresses so any rollback UNMAP
+     * failure keeps a real quarantined slot and adopts owned backing/dup fd cleanly.
+     */
+    slot_init_empty(&sess->bufs[free_i]);
     sess->bufs[free_i].active = true;
+    sess->bufs[free_i].has_backing_id = has_bid;
+    sess->bufs[free_i].backing_dev = bdev;
+    sess->bufs[free_i].backing_ino = bino;
     sess->bufs[free_i].info.handle = alloc_unique_handle_locked(sess);
     sess->bufs[free_i].info.fd = dmabuf_fd;
     sess->bufs[free_i].info.size = size;
@@ -3286,20 +4126,53 @@ static int buf_map_dmabuf_locked(struct xring_npu_session *sess,
     sess->bufs[free_i].info.refcount = 0u;
     sess->active_buffers++;
 
+    if (((map_flags & XRING_NPU_MAP_FLAG_NPU) != 0u && mi.vip.da == 0u) ||
+        ((map_flags & XRING_NPU_MAP_FLAG_MCU) != 0u && mi.mcu.da == 0u)) {
+        int urc = unmap_slot_locked(sess, &sess->bufs[free_i]);
+        if (urc != 0 && sess->bufs[free_i].active && sess->bufs[free_i].quarantined) {
+            adopt_quarantined_backing_locked(&sess->bufs[free_i],
+                                             opt_owned_dmabuf,
+                                             opt_owned_dup_fd);
+            *out_info = sess->bufs[free_i].info;
+            if (opt_quarantined)
+                *opt_quarantined = true;
+        }
+        return -EBADMSG;
+    }
+
     *out_info = sess->bufs[free_i].info;
     return 0;
 }
 
-XRING_NPU_API int xring_npu_buf_map_dmabuf(struct xring_npu_session *sess,
-                                           int32_t dmabuf_fd,
-                                           uint32_t size,
-                                           uint32_t map_flags,
-                                           uint32_t iommu_prot,
-                                           bool guard_4k,
-                                           struct xring_npu_buf_info *out_info)
+static int buf_map_dmabuf_locked(struct xring_npu_session *sess,
+                                 int32_t dmabuf_fd,
+                                 uint32_t size,
+                                 uint32_t map_flags,
+                                 uint32_t iommu_prot,
+                                 bool guard_4k,
+                                 struct xring_npu_buf_info *out_info)
+{
+    return buf_map_dmabuf_ex_locked(sess, dmabuf_fd, size, map_flags,
+                                    iommu_prot, guard_4k, NULL, NULL,
+                                    out_info, NULL);
+}
+
+XRING_NPU_API int xring_npu_buf_map_dmabuf_or_adopt(
+    struct xring_npu_session *sess,
+    int32_t dmabuf_fd,
+    uint32_t size,
+    uint32_t map_flags,
+    uint32_t iommu_prot,
+    bool guard_4k,
+    struct xring_npu_dmabuf *opt_owned_dmabuf,
+    int32_t *opt_owned_dup_fd,
+    struct xring_npu_buf_info *out_info,
+    bool *opt_quarantined)
 {
     int rc;
 
+    if (opt_quarantined)
+        *opt_quarantined = false;
     if (!sess || !out_info || dmabuf_fd < 0 || size == 0u)
         return -EINVAL;
     if (size > XRING_NPU_NBG_MAX_TENSOR_BYTES)
@@ -3313,9 +4186,24 @@ XRING_NPU_API int xring_npu_buf_map_dmabuf(struct xring_npu_session *sess,
         return -EINVAL;
 
     pthread_mutex_lock(&sess->lock);
-    rc = buf_map_dmabuf_locked(sess, dmabuf_fd, size, map_flags, iommu_prot, guard_4k, out_info);
+    rc = buf_map_dmabuf_ex_locked(sess, dmabuf_fd, size, map_flags, iommu_prot,
+                                  guard_4k, opt_owned_dmabuf, opt_owned_dup_fd,
+                                  out_info, opt_quarantined);
     pthread_mutex_unlock(&sess->lock);
     return rc;
+}
+
+XRING_NPU_API int xring_npu_buf_map_dmabuf(struct xring_npu_session *sess,
+                                           int32_t dmabuf_fd,
+                                           uint32_t size,
+                                           uint32_t map_flags,
+                                           uint32_t iommu_prot,
+                                           bool guard_4k,
+                                           struct xring_npu_buf_info *out_info)
+{
+    return xring_npu_buf_map_dmabuf_or_adopt(sess, dmabuf_fd, size, map_flags,
+                                             iommu_prot, guard_4k,
+                                             NULL, NULL, out_info, NULL);
 }
 
 XRING_NPU_API int xring_npu_buf_alloc_ocm(struct xring_npu_session *sess,
@@ -3340,6 +4228,15 @@ XRING_NPU_API int xring_npu_buf_alloc_ocm(struct xring_npu_session *sess,
         return -ENOMEM;
 
     pthread_mutex_lock(&sess->lock);
+    if (sess->closing) {
+        pthread_mutex_unlock(&sess->lock);
+        return -ENODEV;
+    }
+    if (sess->tainted) {
+        rc = session_taint_error_locked(sess);
+        pthread_mutex_unlock(&sess->lock);
+        return rc;
+    }
     if (sess->ocm_used_bytes > XRING_NPU_OCM_USABLE_PAGE_BYTES - aligned_sz) {
         pthread_mutex_unlock(&sess->lock);
         return -ENOMEM;
@@ -3449,23 +4346,12 @@ XRING_NPU_API int xring_npu_buf_alloc_ocm(struct xring_npu_session *sess,
         pthread_mutex_unlock(&sess->lock);
         return rc;
     }
-    if (mi.vip.da == 0u) {
-        (void)sess->ops.ioctl_fn(sess->ops.user_ctx, sess->rpmsg_fd,
-                                 XRING_NPU_IOC_HDEV_DMA_BUFF_UNMAP, &mi);
-        if (sess->kernel_if_memmap_shadow > 0u)
-            sess->kernel_if_memmap_shadow--;
-        if (sess->ocm_live_count == 0u && sess->ocm_fd >= 0) {
-            (void)sess->ops.close_fn(sess->ops.user_ctx, sess->ocm_fd);
-            sess->ocm_fd = -1;
-            sess->ocm_used_bytes = 0u;
-        } else {
-            sess->ocm_used_bytes += aligned_sz;
-        }
-        pthread_mutex_unlock(&sess->lock);
-        return -EBADMSG;
-    }
-
-    memset(&sess->bufs[free_i], 0, sizeof(sess->bufs[free_i]));
+    /*
+     * P1-16 (B3): Hardware OCM MAP succeeded; register active slot IMMEDIATELY
+     * before validating vip_da so rollback UNMAP failure keeps a quarantined slot
+     * and never closes ocm_fd prematurely while the mapping remains live in kernel.
+     */
+    slot_init_empty(&sess->bufs[free_i]);
     sess->bufs[free_i].active = true;
     sess->bufs[free_i].info.handle = alloc_unique_handle_locked(sess);
     sess->bufs[free_i].info.fd = oi.fd;
@@ -3480,6 +4366,22 @@ XRING_NPU_API int xring_npu_buf_alloc_ocm(struct xring_npu_session *sess,
     sess->ocm_used_bytes += aligned_sz;
     sess->ocm_live_count++;
     sess->active_buffers++;
+
+    if (mi.vip.da == 0u) {
+        int urc = unmap_slot_locked(sess, &sess->bufs[free_i]);
+        memset(out_info, 0, sizeof(*out_info));
+        if (urc == 0) {
+            if (sess->ocm_live_count == 0u && sess->ocm_fd >= 0) {
+                (void)sess->ops.close_fn(sess->ops.user_ctx, sess->ocm_fd);
+                sess->ocm_fd = -1;
+                sess->ocm_used_bytes = 0u;
+            }
+        } else if (sess->bufs[free_i].active && sess->bufs[free_i].quarantined) {
+            *out_info = sess->bufs[free_i].info;
+        }
+        pthread_mutex_unlock(&sess->lock);
+        return -EBADMSG;
+    }
 
     *out_info = sess->bufs[free_i].info;
     pthread_mutex_unlock(&sess->lock);
@@ -3505,6 +4407,46 @@ XRING_NPU_API int xring_npu_buf_unmap(struct xring_npu_session *sess,
     return rc;
 }
 
+XRING_NPU_API int xring_npu_buf_unmap_or_quarantine(struct xring_npu_session *sess,
+                                                    uint32_t buf_handle,
+                                                    struct xring_npu_dmabuf *opt_owned_dmabuf,
+                                                    int32_t *opt_owned_dup_fd)
+{
+    struct npu_buf_slot *slot;
+    int rc = 0;
+
+    if (!sess)
+        return -EINVAL;
+    pthread_mutex_lock(&sess->lock);
+    if (buf_handle != 0u) {
+        slot = find_buf_locked(sess, buf_handle);
+        if (!slot) {
+            rc = -ENOENT;
+        } else {
+            rc = unmap_slot_locked(sess, slot);
+            if (rc != 0) {
+                if (slot->quarantined)
+                    adopt_quarantined_backing_locked(slot, opt_owned_dmabuf, opt_owned_dup_fd);
+                pthread_mutex_unlock(&sess->lock);
+                return rc;
+            }
+        }
+    }
+    if (opt_owned_dmabuf && opt_owned_dmabuf->fd >= 0) {
+        int frc = dmabuf_free_locked(sess, opt_owned_dmabuf);
+        if (rc == 0 && frc != 0)
+            rc = frc;
+    }
+    if (opt_owned_dup_fd && *opt_owned_dup_fd >= 0) {
+        int crc = (close(*opt_owned_dup_fd) == 0) ? 0 : -errno;
+        *opt_owned_dup_fd = -1;
+        if (rc == 0 && crc != 0)
+            rc = crc;
+    }
+    pthread_mutex_unlock(&sess->lock);
+    return rc;
+}
+
 XRING_NPU_API int xring_npu_buf_query(struct xring_npu_session *sess,
                                       uint32_t buf_handle,
                                       struct xring_npu_buf_info *out_info)
@@ -3522,6 +4464,31 @@ XRING_NPU_API int xring_npu_buf_query(struct xring_npu_session *sess,
     *out_info = slot->info;
     pthread_mutex_unlock(&sess->lock);
     return 0;
+}
+
+XRING_NPU_API int xring_npu_buf_backing_id(struct xring_npu_session *sess,
+                                           uint32_t buf_handle,
+                                           uint64_t *out_dev,
+                                           uint64_t *out_ino)
+{
+    struct npu_buf_slot *slot;
+    int rc = -ENOENT;
+
+    if (out_dev)
+        *out_dev = 0u;
+    if (out_ino)
+        *out_ino = 0u;
+    if (!sess || buf_handle == 0u || !out_dev || !out_ino)
+        return -EINVAL;
+    pthread_mutex_lock(&sess->lock);
+    slot = find_buf_locked(sess, buf_handle);
+    if (slot && slot->has_backing_id) {
+        *out_dev = slot->backing_dev;
+        *out_ino = slot->backing_ino;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&sess->lock);
+    return rc;
 }
 
 XRING_NPU_API int xring_npu_model_load(struct xring_npu_session *sess,
@@ -3543,10 +4510,16 @@ XRING_NPU_API int xring_npu_model_load(struct xring_npu_session *sess,
     if (rc != 0)
         return rc;
 
+    uint8_t *nbg_copy = (uint8_t *)malloc(nbg_len);
+    if (!nbg_copy)
+        return -ENOMEM;
+    memcpy(nbg_copy, nbg_buf, nbg_len);
+
     pthread_mutex_lock(&sess->lock);
     if (parsed.vip_sram_size > sess->vip_sram_limit_bytes ||
         sess->vip_sram_used_bytes > sess->vip_sram_limit_bytes - parsed.vip_sram_size) {
         pthread_mutex_unlock(&sess->lock);
+        free(nbg_copy);
         return -ENOMEM;
     }
     for (i = 0u; i < XRING_NPU_MAX_MODELS; i++) {
@@ -3554,18 +4527,23 @@ XRING_NPU_API int xring_npu_model_load(struct xring_npu_session *sess,
     }
     if (free_i < 0) {
         pthread_mutex_unlock(&sess->lock);
+        free(nbg_copy);
         return -ENOSPC;
     }
 
     rc = ensure_powered_locked(sess);
     if (rc != 0) {
         pthread_mutex_unlock(&sess->lock);
+        free(nbg_copy);
         return rc;
     }
 
     sess->models[free_i].active = true;
     sess->models[free_i].handle = alloc_unique_handle_locked(sess);
     sess->models[free_i].inflight_refs = 0u;
+    sess->models[free_i].parse_flags = opts ? opts->flags : 0u;
+    sess->models[free_i].nbg_copy = nbg_copy;
+    sess->models[free_i].nbg_len = nbg_len;
     sess->models[free_i].info = parsed;
     sess->vip_sram_used_bytes += parsed.vip_sram_size;
     sess->active_models++;
@@ -3599,6 +4577,7 @@ XRING_NPU_API int xring_npu_model_unload(struct xring_npu_session *sess,
         sess->vip_sram_used_bytes -= m->info.vip_sram_size;
     else
         sess->vip_sram_used_bytes = 0u;
+    free(m->nbg_copy);
     memset(m, 0, sizeof(*m));
     if (sess->active_models > 0u)
         sess->active_models--;
@@ -3643,6 +4622,11 @@ static int job_submit_locked(struct xring_npu_session *sess,
     memset(in_slots, 0, sizeof(in_slots));
     memset(out_slots, 0, sizeof(out_slots));
 
+    if (sess->closing)
+        return -ENODEV;
+    if (sess->tainted)
+        return session_taint_error_locked(sess);
+
     m = find_model_locked(sess, req->model_handle);
     if (!m)
         return -ENOENT;
@@ -3652,8 +4636,8 @@ static int job_submit_locked(struct xring_npu_session *sess,
     for (i = 0u; i < req->num_inputs; i++) {
         uint64_t end;
         struct npu_buf_slot *b = find_buf_locked(sess, req->inputs[i].buf_handle);
-        if (!b)
-            return -ENOENT;
+        if (!b || b->quarantined)
+            return b ? ((b->unmap_err < 0) ? b->unmap_err : -EIO) : -ENOENT;
         if ((b->info.iommu_prot & XRING_NPU_IOMMU_READ) == 0u)
             return -EACCES;
         if (req->inputs[i].length == 0u ||
@@ -3671,8 +4655,8 @@ static int job_submit_locked(struct xring_npu_session *sess,
     for (i = 0u; i < req->num_outputs; i++) {
         uint64_t end;
         struct npu_buf_slot *b = find_buf_locked(sess, req->outputs[i].buf_handle);
-        if (!b)
-            return -ENOENT;
+        if (!b || b->quarantined)
+            return b ? ((b->unmap_err < 0) ? b->unmap_err : -EIO) : -ENOENT;
         if ((b->info.iommu_prot & XRING_NPU_IOMMU_WRITE) == 0u)
             return -EACCES;
         if (req->outputs[i].length == 0u ||
@@ -3773,24 +4757,26 @@ struct rpmsg_4phase_out {
     uint32_t task_id;
     uint32_t launch_msg_id;
     int32_t  fw_status;
+    int32_t  cancel_err;
     uint64_t ts_recv;
     uint64_t ts_fw;
     uint64_t ts_hw;
     uint64_t hw_time_us;
 };
 
-static uint32_t rpmsg_alloc_msg_id_locked(struct xring_npu_session *s)
+static uint32_t rpmsg_alloc_msg_id(struct xring_npu_session *s)
 {
-    uint32_t mid = next_nonzero_handle(&s->next_msg_id);
-    if (mid == XRING_NPU_IPC_CMD_CANCEL_MSGID)
-        mid = next_nonzero_handle(&s->next_msg_id);
-    return mid;
+    for (;;) {
+        uint32_t mid = (uint32_t)atomic_fetch_add(&s->next_msg_id, 1u) + 1u;
+        if (mid != 0u && mid != XRING_NPU_IPC_CMD_CANCEL_MSGID)
+            return mid;
+    }
 }
 
-static int rpmsg_transact_locked(struct xring_npu_session *s, int fd,
-                                 const void *tx_buf, size_t tx_len,
-                                 void *rx_buf, size_t rx_expected_len,
-                                 struct xring_npu_rpmsg_rsp_hdr *out_rsp)
+static int rpmsg_transact_unlocked(struct xring_npu_session *s, int fd,
+                                   const void *tx_buf, size_t tx_len,
+                                   void *rx_buf, size_t rx_expected_len,
+                                   struct xring_npu_rpmsg_rsp_hdr *out_rsp)
 {
     struct xring_npu_rpmsg_hdr tx_hdr;
     struct xring_npu_rpmsg_rsp_hdr rsp;
@@ -3842,7 +4828,21 @@ static int rpmsg_transact_locked(struct xring_npu_session *s, int fd,
     return 0;
 }
 
-static int rpmsg_open_stream_locked(struct xring_npu_session *s, int *out_fd)
+static int rpmsg_transact_ctrl_unlocked(struct xring_npu_session *s, int ctrl_fd,
+                                        const void *tx_buf, size_t tx_len,
+                                        void *rx_buf, size_t rx_expected_len,
+                                        struct xring_npu_rpmsg_rsp_hdr *out_rsp)
+{
+    int rc;
+
+    pthread_mutex_lock(&s->ctrl_io_lock);
+    rc = rpmsg_transact_unlocked(s, ctrl_fd, tx_buf, tx_len,
+                                 rx_buf, rx_expected_len, out_rsp);
+    pthread_mutex_unlock(&s->ctrl_io_lock);
+    return rc;
+}
+
+static int rpmsg_open_stream_unlocked(struct xring_npu_session *s, int *out_fd)
 {
     char p[XRING_NPU_PATH_MAX + 64u];
     uint32_t attempt;
@@ -3864,7 +4864,7 @@ static int rpmsg_open_stream_locked(struct xring_npu_session *s, int *out_fd)
         if (fd != -ENODEV && fd != -EAGAIN)
             break;
         if (attempt < s->rpmsg_retry_max) {
-            s->rpmsg_retry_count++;
+            atomic_fetch_add(&s->rpmsg_retry_count, 1u);
             if (s->ops.sleep_us_fn && s->rpmsg_retry_delay_us > 0u)
                 s->ops.sleep_us_fn(s->ops.user_ctx, s->rpmsg_retry_delay_us);
         }
@@ -3872,7 +4872,7 @@ static int rpmsg_open_stream_locked(struct xring_npu_session *s, int *out_fd)
     return rc;
 }
 
-static void rpmsg_close_stream_locked(struct xring_npu_session *s, int *stream_fd)
+static void rpmsg_close_stream_unlocked(struct xring_npu_session *s, int *stream_fd)
 {
     if (!stream_fd || *stream_fd < 0)
         return;
@@ -3882,9 +4882,41 @@ static void rpmsg_close_stream_locked(struct xring_npu_session *s, int *stream_f
     *stream_fd = -1;
 }
 
-static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
-                                    const struct rpmsg_4phase_params *params,
-                                    struct rpmsg_4phase_out *out)
+static int rpmsg_send_cancel_task_unlocked(struct xring_npu_session *s,
+                                           int ctrl_fd,
+                                           uint32_t task_id,
+                                           int32_t *opt_fw_status)
+{
+    struct xring_npu_rpmsg_cancel_task_req creq;
+    struct xring_npu_rpmsg_rsp_hdr crsp;
+    struct xring_npu_rpmsg_rsp_hdr crsp_hdr;
+    uint32_t pid = (uint32_t)getpid();
+    uint32_t tid = current_tid_u32();
+    uint32_t mid = rpmsg_alloc_msg_id(s);
+    int rc;
+
+    memset(&creq, 0, sizeof(creq));
+    xring_npu_rpmsg_hdr_init(&creq.header, pid, tid,
+                             XRING_NPU_RPMSG_CMD_CANCEL_TASK, mid);
+    creq.task_id = task_id;
+    rc = rpmsg_transact_ctrl_unlocked(s, ctrl_fd, &creq, sizeof(creq),
+                                      &crsp, sizeof(crsp), &crsp_hdr);
+    if (opt_fw_status && crsp_hdr.status != 0)
+        *opt_fw_status = crsp_hdr.status;
+    return rc;
+}
+
+/*
+ * P1-18: Execute full 4-phase RPMSG lifecycle WITHOUT holding sess->lock so
+ * concurrent task-level cancellation (xring_npu_job_cancel) never deadlocks
+ * against an in-flight blocking LAUNCH_TASK. Caller MUST hold an active_hw_ops
+ * pin and MUST NOT hold sess->lock.
+ */
+static int rpmsg_exec_4phase_unlocked(struct xring_npu_session *s,
+                                      int ctrl_fd,
+                                      const struct rpmsg_4phase_params *params,
+                                      uint32_t opt_job_id,
+                                      struct rpmsg_4phase_out *out)
 {
     uint32_t pid = (uint32_t)getpid();
     uint32_t tid = current_tid_u32();
@@ -3897,11 +4929,33 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
     int rc = 0;
 
     memset(out, 0, sizeof(*out));
-    if (!s->powered_on || s->rpmsg_fd < 0)
+    if (ctrl_fd < 0)
         return -ENODEV;
+    if (!params || params->ntd_mcu_va == 0u ||
+        params->ntd_len < sizeof(struct xring_npu_ntd_wire_hdr) ||
+        (params->ntd_len & (XRING_NPU_PAGE_SIZE - 1u)) != 0u)
+        return -EINVAL;
+    if (params->patch_io_flag != 0u &&
+        (params->vtd_patchio_va == 0u ||
+         params->vtd_patchio_len < 8u ||
+         (params->vtd_patchio_len & (XRING_NPU_PAGE_SIZE - 1u)) != 0u))
+        return -EINVAL;
+
+    if (opt_job_id != 0u) {
+        bool cancelled = false;
+        pthread_mutex_lock(&s->lock);
+        {
+            struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+            if (j && j->cancel_state != XRING_NPU_CANCEL_NONE)
+                cancelled = true;
+        }
+        pthread_mutex_unlock(&s->lock);
+        if (cancelled)
+            return -ECANCELED;
+    }
 
     /* Phase 0: open dedicated per-stream /dev/hpc-rpmsg fd. */
-    rc = rpmsg_open_stream_locked(s, &stream_fd);
+    rc = rpmsg_open_stream_unlocked(s, &stream_fd);
     if (rc != 0)
         return rc;
 
@@ -3909,15 +4963,15 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
     {
         struct xring_npu_rpmsg_create_stream_req req;
         struct xring_npu_rpmsg_create_stream_rsp rsp;
-        uint32_t mid = rpmsg_alloc_msg_id_locked(s);
+        uint32_t mid = rpmsg_alloc_msg_id(s);
 
         memset(&req, 0, sizeof(req));
         xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
                                  XRING_NPU_RPMSG_CMD_CREATE_STREAM, mid);
         req.stream_cfg0 = 0u;
         req.rsv0 = 0u;
-        rc = rpmsg_transact_locked(s, stream_fd, &req, sizeof(req),
-                                   &rsp, sizeof(rsp), &rsp_hdr);
+        rc = rpmsg_transact_unlocked(s, stream_fd, &req, sizeof(req),
+                                     &rsp, sizeof(rsp), &rsp_hdr);
         if (rc != 0) {
             out->fw_status = rsp_hdr.status;
             goto cleanup;
@@ -3928,11 +4982,26 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
         out->stream_id = stream_id;
     }
 
+    if (opt_job_id != 0u) {
+        bool cancelled = false;
+        pthread_mutex_lock(&s->lock);
+        {
+            struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+            if (j && j->cancel_state != XRING_NPU_CANCEL_NONE)
+                cancelled = true;
+        }
+        pthread_mutex_unlock(&s->lock);
+        if (cancelled) {
+            rc = -ECANCELED;
+            goto cleanup;
+        }
+    }
+
     /* Phase 2: SUBMIT_TASK (0x04, TX 48 B -> RX 48 B) on control fd. */
     {
         struct xring_npu_rpmsg_submit_task_req req;
         struct xring_npu_rpmsg_submit_task_rsp rsp;
-        uint32_t mid = rpmsg_alloc_msg_id_locked(s);
+        uint32_t mid = rpmsg_alloc_msg_id(s);
 
         memset(&req, 0, sizeof(req));
         xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
@@ -3945,8 +5014,8 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
         req.npu_ssid = params->npu_ssid;
         req.ddr_freq = params->ddr_freq;
         req.npu_freq = params->npu_freq;
-        rc = rpmsg_transact_locked(s, s->rpmsg_fd, &req, sizeof(req),
-                                   &rsp, sizeof(rsp), &rsp_hdr);
+        rc = rpmsg_transact_ctrl_unlocked(s, ctrl_fd, &req, sizeof(req),
+                                          &rsp, sizeof(rsp), &rsp_hdr);
         if (rc != 0) {
             out->fw_status = rsp_hdr.status;
             goto cleanup;
@@ -3957,11 +5026,30 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
         out->task_id = task_id;
     }
 
-    /* Phase 3: LAUNCH_TASK (0x05, TX 156 B -> RX 44 B) on stream_fd. */
+    if (opt_job_id != 0u) {
+        bool cancelled = false;
+        pthread_mutex_lock(&s->lock);
+        {
+            struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+            if (j) {
+                j->hw_stream_id = stream_id;
+                j->hw_task_id = task_id;
+                j->hw_submitted = true;
+                cancelled = (j->cancel_state != XRING_NPU_CANCEL_NONE);
+            }
+        }
+        pthread_mutex_unlock(&s->lock);
+        if (cancelled) {
+            rc = -ECANCELED;
+            goto cleanup;
+        }
+    }
+
+    /* Phase 3: LAUNCH_TASK (0x05, TX 156 B -> RX 44 B) on stream_fd (unlocked). */
     {
         struct xring_npu_rpmsg_launch_task_req req;
         struct xring_npu_rpmsg_rsp_hdr rsp;
-        uint32_t mid = rpmsg_alloc_msg_id_locked(s);
+        uint32_t mid = rpmsg_alloc_msg_id(s);
 
         memset(&req, 0, sizeof(req));
         xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
@@ -3980,8 +5068,8 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
         req.npu_freq = params->npu_freq;
         out->launch_msg_id = mid;
 
-        rc = rpmsg_transact_locked(s, stream_fd, &req, sizeof(req),
-                                   &rsp, sizeof(rsp), &rsp_hdr);
+        rc = rpmsg_transact_unlocked(s, stream_fd, &req, sizeof(req),
+                                     &rsp, sizeof(rsp), &rsp_hdr);
         out->fw_status = rsp_hdr.status;
         out->ts_recv = xring_npu_rpmsg_rsp_ts_recv(&rsp_hdr);
         out->ts_fw = xring_npu_rpmsg_rsp_ts_fw(&rsp_hdr);
@@ -3989,25 +5077,85 @@ static int rpmsg_exec_4phase_locked(struct xring_npu_session *s,
         out->hw_time_us = calc_hw_time_us(out->ts_recv, out->ts_fw, out->ts_hw);
     }
 
-cleanup:
-    /* Phase 4a: CANCEL_TASK (0x15, TX 20 B -> RX 44 B) on control fd. */
-    if (task_submitted) {
-        struct xring_npu_rpmsg_cancel_task_req creq;
-        struct xring_npu_rpmsg_rsp_hdr crsp;
-        struct xring_npu_rpmsg_rsp_hdr crsp_hdr;
-        uint32_t mid = rpmsg_alloc_msg_id_locked(s);
-        int crc;
+    if (opt_job_id != 0u) {
+        pthread_mutex_lock(&s->lock);
+        {
+            struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+            if (j && j->cancel_state != XRING_NPU_CANCEL_NONE && rc == 0)
+                rc = (j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE && j->cancel_err != 0)
+                         ? j->cancel_err : -ECANCELED;
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
 
-        memset(&creq, 0, sizeof(creq));
-        xring_npu_rpmsg_hdr_init(&creq.header, pid, tid,
-                                 XRING_NPU_RPMSG_CMD_CANCEL_TASK, mid);
-        creq.task_id = task_id;
-        crc = rpmsg_transact_locked(s, s->rpmsg_fd, &creq, sizeof(creq),
-                                    &crsp, sizeof(crsp), &crsp_hdr);
-        if (rc == 0 && crc != 0) {
-            rc = crc;
-            if (crsp_hdr.status != 0)
-                out->fw_status = crsp_hdr.status;
+cleanup:
+    /*
+     * Phase 4a: CANCEL_TASK (0x15, TX 20 B -> RX 44 B) on control fd.
+     * P1-18 (B4): explicit cancel state machine; NEVER drop CANCEL_TASK errors
+     * behind -ECANCELED and NEVER clear hw_submitted unless CANCEL_TASK succeeded.
+     */
+    if (task_submitted) {
+        bool need_cancel = true;
+        bool was_user_cancel = false;
+        if (opt_job_id != 0u) {
+            pthread_mutex_lock(&s->lock);
+            {
+                struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+                if (j) {
+                    was_user_cancel = (j->cancel_state != XRING_NPU_CANCEL_NONE);
+                    if (j->cancel_state == XRING_NPU_CANCEL_CONFIRMED ||
+                        j->cancel_state == XRING_NPU_CANCEL_SENDING ||
+                        j->hw_cancel_busy) {
+                        need_cancel = false;
+                    } else {
+                        j->hw_cancel_busy = true;
+                        if (was_user_cancel)
+                            j->cancel_state = XRING_NPU_CANCEL_SENDING;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&s->lock);
+        }
+        if (need_cancel) {
+            int32_t c_fw = 0;
+            int crc = rpmsg_send_cancel_task_unlocked(s, ctrl_fd, task_id, &c_fw);
+            if (opt_job_id != 0u) {
+                pthread_mutex_lock(&s->lock);
+                {
+                    struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+                    if (j) {
+                        j->hw_cancel_busy = false;
+                        if (crc == 0) {
+                            j->hw_submitted = false;
+                            if (was_user_cancel || j->cancel_state == XRING_NPU_CANCEL_SENDING) {
+                                j->cancel_state = XRING_NPU_CANCEL_CONFIRMED;
+                                j->cancel_err = 0;
+                            }
+                        } else {
+                            /* Retain hw_submitted=true and mark retryable on hardware cancel failure! */
+                            j->cancel_state = XRING_NPU_CANCEL_FAILED_RETRYABLE;
+                            j->cancel_err = crc;
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&s->lock);
+            }
+            if (crc != 0) {
+                out->cancel_err = crc;
+                if (rc == 0 || rc == -ECANCELED) {
+                    rc = crc;
+                    if (c_fw != 0)
+                        out->fw_status = c_fw;
+                }
+            }
+        } else if (opt_job_id != 0u) {
+            pthread_mutex_lock(&s->lock);
+            {
+                struct npu_job_slot *j = find_job_locked(s, opt_job_id);
+                if (j && j->cancel_state == XRING_NPU_CANCEL_CONFIRMED)
+                    j->hw_submitted = false;
+            }
+            pthread_mutex_unlock(&s->lock);
         }
     }
 
@@ -4016,15 +5164,15 @@ cleanup:
         struct xring_npu_rpmsg_exit_stream_req ereq;
         struct xring_npu_rpmsg_rsp_hdr ersp;
         struct xring_npu_rpmsg_rsp_hdr ersp_hdr;
-        uint32_t mid = rpmsg_alloc_msg_id_locked(s);
+        uint32_t mid = rpmsg_alloc_msg_id(s);
         int erc;
 
         memset(&ereq, 0, sizeof(ereq));
         xring_npu_rpmsg_hdr_init(&ereq.header, pid, tid,
                                  XRING_NPU_RPMSG_CMD_EXIT_STREAM, mid);
         ereq.stream_id = stream_id;
-        erc = rpmsg_transact_locked(s, stream_fd, &ereq, sizeof(ereq),
-                                    &ersp, sizeof(ersp), &ersp_hdr);
+        erc = rpmsg_transact_unlocked(s, stream_fd, &ereq, sizeof(ereq),
+                                      &ersp, sizeof(ersp), &ersp_hdr);
         if (rc == 0 && erc != 0) {
             rc = erc;
             if (ersp_hdr.status != 0)
@@ -4033,19 +5181,48 @@ cleanup:
     }
 
     /* Always close per-stream /dev/hpc-rpmsg fd (zero fd leak on error or success). */
-    rpmsg_close_stream_locked(s, &stream_fd);
+    rpmsg_close_stream_unlocked(s, &stream_fd);
     return rc;
 }
+
+static int dmabuf_sync_locked(struct xring_npu_session *sess,
+                              int32_t dmabuf_fd,
+                              uint32_t sync_flags);
+
+static int exec_linked_nbg_mapped_locked(struct xring_npu_session *sess,
+                                         const uint8_t *nbg_buf,
+                                         size_t nbg_len,
+                                         const struct xring_npu_vip_link_opts *link_opts,
+                                         uint32_t priority,
+                                         uint32_t ddr_freq,
+                                         uint32_t num_inputs,
+                                         const uint32_t *in_vip_das,
+                                         uint32_t num_outputs,
+                                         const uint32_t *out_vip_das,
+                                         uint32_t opt_job_id,
+                                         struct rpmsg_4phase_out *out_r4);
 
 static int job_execute_one_locked(struct xring_npu_session *sess,
                                   uint32_t job_id,
                                   struct xring_npu_job_info *opt_info)
 {
     struct npu_job_slot *j;
-    struct rpmsg_4phase_params params;
+    struct npu_model_slot *m;
+    struct xring_npu_vip_hw_cfg hw_cfg;
+    struct xring_npu_vip_mem_sizes sizes;
+    struct xring_npu_vip_link_opts lopts;
     struct rpmsg_4phase_out r4;
-    uint32_t i;
+    uint32_t in_vip_das[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t out_vip_das[XRING_NPU_NBG_MAX_TENSORS];
+    int32_t out_fds[XRING_NPU_NBG_MAX_TENSORS];
+    uint32_t out_fd_cnt = 0u;
+    uint32_t i, k;
+    int32_t cleanup_err = 0;
     int rc = 0;
+
+    memset(&r4, 0, sizeof(r4));
+    memset(in_vip_das, 0, sizeof(in_vip_das));
+    memset(out_vip_das, 0, sizeof(out_vip_das));
 
     j = find_job_locked(sess, job_id);
     if (!j)
@@ -4069,58 +5246,161 @@ static int job_execute_one_locked(struct xring_npu_session *sess,
 
     j->info.state = XRING_NPU_JOB_RUNNING;
 
+    /*
+     * Real task-descriptor contract (ALL-P0-17):
+     * NEVER submit an input/output tensor MCU IOVA or fixed base address as an NTD.
+     * Require an executable VPMN .nb capable of independent VIP9000 linking + real
+     * NTD/VTD/PatchIO DMA-BUF construction, and Fail-Closed with -ENOTSUP otherwise.
+     */
+    m = find_model_locked(sess, j->info.model_handle);
+    if (!m || !m->nbg_copy || m->nbg_len == 0u) {
+        rc = -ENOTSUP;
+        goto fail_locked;
+    }
+    if (j->info.num_inputs > XRING_NPU_NBG_MAX_TENSORS ||
+        j->info.num_outputs > XRING_NPU_NBG_MAX_TENSORS) {
+        rc = -ENOTSUP;
+        goto fail_locked;
+    }
+
+    memset(&lopts, 0, sizeof(lopts));
+    xring_npu_vip_hw_cfg_o1_default(&hw_cfg);
+    lopts.hw_cfg = &hw_cfg;
+    if ((m->parse_flags & XRING_NPU_NBG_F_ALLOW_ANY_TARGET) != 0u)
+        lopts.flags |= XRING_NPU_VIP_LINK_F_ALLOW_ANY_TGT;
+
+    rc = xring_npu_vip_calc_sizes(m->nbg_copy, m->nbg_len, &hw_cfg, lopts.flags, NULL, &sizes);
+    if (rc != 0)
+        goto fail_locked;
+
+    for (i = 0u; i < j->info.num_inputs; i++) {
+        struct npu_buf_slot *b = find_buf_locked(sess, j->inputs[i].buf_handle);
+        uint64_t da64;
+        if (!b || b->info.buf_type != XRING_NPU_HPC_MEM_BUF_DMA || b->info.vip_da == 0u) {
+            rc = -ENOTSUP;
+            goto fail_locked;
+        }
+        /* Reject synthetic raw fds with no backing identity before submitting RPMSG. */
+        if (sess->ops.backing_id_fn != NULL && !b->has_backing_id) {
+            rc = -EBADF;
+            goto fail_locked;
+        }
+        da64 = (uint64_t)b->info.vip_da + (uint64_t)j->inputs[i].offset;
+        if (da64 > UINT32_MAX) {
+            rc = -EOVERFLOW;
+            goto fail_locked;
+        }
+        if ((da64 & 63u) != 0u) {
+            rc = -ENOTSUP;
+            goto fail_locked;
+        }
+        in_vip_das[i] = (uint32_t)da64;
+    }
+
+    for (i = 0u; i < j->info.num_outputs; i++) {
+        struct npu_buf_slot *b = find_buf_locked(sess, j->outputs[i].buf_handle);
+        uint64_t da64;
+        bool dup = false;
+        if (!b || b->info.buf_type != XRING_NPU_HPC_MEM_BUF_DMA || b->info.vip_da == 0u) {
+            rc = -ENOTSUP;
+            goto fail_locked;
+        }
+        if (sess->ops.backing_id_fn != NULL && !b->has_backing_id) {
+            rc = -EBADF;
+            goto fail_locked;
+        }
+        da64 = (uint64_t)b->info.vip_da + (uint64_t)j->outputs[i].offset;
+        if (da64 > UINT32_MAX) {
+            rc = -EOVERFLOW;
+            goto fail_locked;
+        }
+        if ((da64 & 63u) != 0u) {
+            rc = -ENOTSUP;
+            goto fail_locked;
+        }
+        out_vip_das[i] = (uint32_t)da64;
+        for (k = 0u; k < out_fd_cnt; k++) {
+            if (out_fds[k] == b->info.fd) { dup = true; break; }
+        }
+        if (!dup)
+            out_fds[out_fd_cnt++] = b->info.fd;
+    }
+
+    /*
+     * P1-14 (B1): Caller / adapter strictly owns paired DMA_BUF_SYNC_START|WRITE ->
+     * CPU write -> DMA_BUF_SYNC_END|WRITE for input tensors. NEVER emit an unpaired
+     * WRITE END here on caller input fds; runtime only pairs WRITE START/END on its
+     * own internal PatchIO/NTD/role DMA-BUFs.
+     */
     if (j->perf_level != XRING_NPU_PERF_IDLE) {
         rc = apply_freq_locked(sess, xring_npu_perf_level_to_hz(j->perf_level));
-        if (rc != 0) {
-            j->info.state = XRING_NPU_JOB_FAILED;
-            j->info.status_err = rc;
-            j->info.complete_ms = sess_now_ms(sess);
-            release_job_refs_locked(sess, j);
-            if (opt_info)
-                *opt_info = j->info;
-            return rc;
-        }
+        if (rc != 0)
+            goto fail_locked;
     }
     j->info.voted_freq_hz = sess->voted_freq_hz;
 
-    memset(&params, 0, sizeof(params));
-    {
-        bool ntd_ov = false;
-        params.ntd_len = align_page_u32((uint32_t)sizeof(struct xring_npu_ntd_wire_hdr), &ntd_ov);
+    rc = exec_linked_nbg_mapped_locked(sess, m->nbg_copy, m->nbg_len, &lopts,
+                                       j->priority, 0u,
+                                       j->info.num_inputs, in_vip_das,
+                                       j->info.num_outputs, out_vip_das,
+                                       job_id,
+                                       &r4);
+    j = find_job_locked(sess, job_id);
+    if (!j)
+        return (rc != 0) ? rc : -ENOENT;
+    if (j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE) {
+        if (rc == 0 || rc == -ECANCELED)
+            rc = (j->cancel_err != 0) ? j->cancel_err : -EIO;
+    } else if (rc == 0 && j->cancel_state != XRING_NPU_CANCEL_NONE) {
+        rc = -ECANCELED;
     }
-    params.frame_num = 1u;
-    params.trigger_vtd_num = 1u;
-    params.npu_freq = sess->voted_freq_hz / 1000000u; /* RPMSG wire unit is MHz */
-    for (i = 0u; i < j->info.num_inputs; i++) {
-        struct npu_buf_slot *b = find_buf_locked(sess, j->inputs[i].buf_handle);
-        if (!b)
-            continue;
-        if (params.ntd_mcu_va == 0u && b->info.mcu_da != 0u) {
-            params.ntd_mcu_va = b->info.mcu_da;
-            params.mcu_sid = b->info.mcu_sid;
-            params.mcu_ssid = b->info.mcu_ssid;
+    if (rc == 0) {
+        /*
+         * P1-15 (B2): Complete the FULL output synchronization cycle (READ START +
+         * READ END on EVERY output fd) BEFORE publishing XRING_NPU_JOB_COMPLETED or
+         * incrementing jobs_completed. Preserve first error and NEVER discard rollback
+         * or secondary READ END errors.
+         */
+        uint32_t read_started = 0u;
+        for (k = 0u; k < out_fd_cnt; k++) {
+            int src = dmabuf_sync_locked(sess, out_fds[k],
+                                         XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ);
+            if (src != 0) {
+                rc = src;
+                break;
+            }
+            read_started++;
         }
-        if (params.npu_sid == 0 && b->info.vip_sid != 0) {
-            params.npu_sid = b->info.vip_sid;
-            params.npu_ssid = b->info.vip_ssid;
+        if (rc != 0) {
+            for (k = 0u; k < read_started; k++) {
+                int rb_rc = dmabuf_sync_locked(sess, out_fds[k],
+                                               XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+                if (rb_rc != 0) {
+                    sess->sync_rollback_errors++;
+                    sess->last_sync_rollback_err = rb_rc;
+                    if (cleanup_err == 0)
+                        cleanup_err = rb_rc;
+                }
+            }
+        } else {
+            for (k = 0u; k < read_started; k++) {
+                int erc = dmabuf_sync_locked(sess, out_fds[k],
+                                             XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+                if (erc != 0) {
+                    if (rc == 0) {
+                        rc = erc;
+                    } else {
+                        sess->sync_rollback_errors++;
+                        sess->last_sync_rollback_err = erc;
+                        if (cleanup_err == 0)
+                            cleanup_err = erc;
+                    }
+                }
+            }
         }
-    }
-    for (i = 0u; i < j->info.num_outputs && params.ntd_mcu_va == 0u; i++) {
-        struct npu_buf_slot *b = find_buf_locked(sess, j->outputs[i].buf_handle);
-        if (b && b->info.mcu_da != 0u) {
-            params.ntd_mcu_va = b->info.mcu_da;
-            params.mcu_sid = b->info.mcu_sid;
-            params.mcu_ssid = b->info.mcu_ssid;
-        }
-    }
-    if (params.ntd_mcu_va == 0u) {
-        params.ntd_mcu_va = XRING_NPU_MCU_IOVA_START;
-        params.mcu_sid = 0xC;
-        params.mcu_ssid = 0x12;
     }
 
-    rc = rpmsg_exec_4phase_locked(sess, &params, &r4);
-
+fail_locked:
     j->info.rpmsg_msg_id = r4.launch_msg_id;
     j->info.stream_id = r4.stream_id;
     j->info.task_id = r4.task_id;
@@ -4131,9 +5411,21 @@ static int job_execute_one_locked(struct xring_npu_session *sess,
     j->info.hw_time_us = r4.hw_time_us;
     j->info.complete_ms = sess_now_ms(sess);
     j->info.status_err = rc;
+    j->info.cancel_state = j->cancel_state;
+    j->info.cancel_err = j->cancel_err;
+    j->info.cleanup_err = cleanup_err;
+    j->info.hw_submitted = j->hw_submitted;
     if (rc == 0) {
         j->info.state = XRING_NPU_JOB_COMPLETED;
         sess->jobs_completed++;
+    } else if (j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE) {
+        /* Hardware CANCEL_TASK failed: expose FAILED + retryable cancel state, NEVER mask as CANCELLED. */
+        j->info.state = XRING_NPU_JOB_FAILED;
+    } else if (rc == -ECANCELED || j->cancel_state != XRING_NPU_CANCEL_NONE) {
+        j->info.state = XRING_NPU_JOB_CANCELLED;
+        if (j->info.status_err == 0)
+            j->info.status_err = -ECANCELED;
+        sess->jobs_cancelled++;
     } else {
         j->info.state = XRING_NPU_JOB_FAILED;
     }
@@ -4200,8 +5492,10 @@ XRING_NPU_API int xring_npu_job_cancel(struct xring_npu_session *sess,
                                        uint32_t job_id)
 {
     struct npu_job_slot *j;
-    struct xring_npu_cancel_all_stream_msg cmsg;
-    uint32_t pid = (uint32_t)getpid();
+    bool send_hw_cancel = false;
+    uint32_t tid_cancel = 0u;
+    int ctrl_fd = -1;
+    int rc = 0;
 
     if (!sess || job_id == 0u)
         return -EINVAL;
@@ -4212,34 +5506,91 @@ XRING_NPU_API int xring_npu_job_cancel(struct xring_npu_session *sess,
         pthread_mutex_unlock(&sess->lock);
         return -ENOENT;
     }
-    if (j->info.state == XRING_NPU_JOB_RUNNING) {
+    if (j->info.state == XRING_NPU_JOB_QUEUED) {
+        /*
+         * P1-18: QUEUED job has NOT been dispatched to hardware yet; cancel
+         * purely locally without emitting a PID-wide CANCEL_PID broadcast.
+         */
+        j->cancel_state = XRING_NPU_CANCEL_CONFIRMED;
+        j->cancel_err = 0;
+        j->info.cancel_state = j->cancel_state;
+        j->info.cancel_err = 0;
+        j->info.hw_submitted = false;
+        j->info.state = XRING_NPU_JOB_CANCELLED;
+        j->info.status_err = -ECANCELED;
+        j->info.complete_ms = sess_now_ms(sess);
+        sess->jobs_cancelled++;
+        release_job_refs_locked(sess, j);
         pthread_mutex_unlock(&sess->lock);
-        return -EBUSY;
+        return 0;
     }
-    if (j->info.state != XRING_NPU_JOB_QUEUED) {
+    if (j->info.state == XRING_NPU_JOB_RUNNING ||
+        (j->hw_submitted && j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE)) {
+        if (j->cancel_state == XRING_NPU_CANCEL_CONFIRMED ||
+            j->cancel_state == XRING_NPU_CANCEL_SENDING ||
+            j->hw_cancel_busy) {
+            pthread_mutex_unlock(&sess->lock);
+            return -EALREADY;
+        }
+        if (j->cancel_state == XRING_NPU_CANCEL_REQUESTED && !j->hw_submitted) {
+            pthread_mutex_unlock(&sess->lock);
+            return -EALREADY;
+        }
+        if (j->hw_submitted && sess->powered_on && sess->rpmsg_fd >= 0 && !sess->closing) {
+            j->cancel_state = XRING_NPU_CANCEL_SENDING;
+            j->hw_cancel_busy = true;
+            j->info.cancel_state = j->cancel_state;
+            tid_cancel = j->hw_task_id;
+            ctrl_fd = sess->rpmsg_fd;
+            sess->active_hw_ops++;
+            send_hw_cancel = true;
+        } else {
+            j->cancel_state = XRING_NPU_CANCEL_REQUESTED;
+            j->info.cancel_state = j->cancel_state;
+        }
         pthread_mutex_unlock(&sess->lock);
-        return -EALREADY;
+        if (!send_hw_cancel)
+            return 0;
+
+        /* Send exact task-level CANCEL_TASK (0x15) unlocked (strictly checks short-write/IO). */
+        rc = rpmsg_send_cancel_task_unlocked(sess, ctrl_fd, tid_cancel, NULL);
+
+        pthread_mutex_lock(&sess->lock);
+        j = find_job_locked(sess, job_id);
+        if (j) {
+            j->hw_cancel_busy = false;
+            if (rc == 0) {
+                j->cancel_state = XRING_NPU_CANCEL_CONFIRMED;
+                j->cancel_err = 0;
+                j->hw_submitted = false;
+            } else {
+                j->cancel_state = XRING_NPU_CANCEL_FAILED_RETRYABLE;
+                j->cancel_err = rc;
+                /* Preserve j->hw_submitted = true so retry remains valid! */
+            }
+            j->info.cancel_state = j->cancel_state;
+            j->info.cancel_err = j->cancel_err;
+            j->info.hw_submitted = j->hw_submitted;
+        }
+        hw_op_release_locked(sess);
+        pthread_mutex_unlock(&sess->lock);
+        return rc;
     }
 
-    if (sess->rpmsg_fd >= 0 && sess->powered_on) {
-        xring_npu_cancel_msg_init(&cmsg, pid, pid, pid);
-        (void)sess->ops.write_fn(sess->ops.user_ctx, sess->rpmsg_fd, &cmsg, sizeof(cmsg));
-    }
-
-    j->info.state = XRING_NPU_JOB_CANCELLED;
-    j->info.status_err = -ECANCELED;
-    j->info.complete_ms = sess_now_ms(sess);
-    sess->jobs_cancelled++;
-    release_job_refs_locked(sess, j);
     pthread_mutex_unlock(&sess->lock);
-    return 0;
+    return -EALREADY;
 }
 
 XRING_NPU_API int xring_npu_job_cancel_all(struct xring_npu_session *sess,
                                            uint32_t *out_cancelled)
 {
     uint32_t cnt = 0u;
+    uint32_t hw_cnt = 0u;
+    uint32_t cancel_jids[XRING_NPU_MAX_JOBS];
+    uint32_t cancel_tids[XRING_NPU_MAX_JOBS];
+    int ctrl_fd = -1;
     uint32_t i;
+    int first_err = 0;
 
     if (out_cancelled)
         *out_cancelled = 0u;
@@ -4248,26 +5599,88 @@ XRING_NPU_API int xring_npu_job_cancel_all(struct xring_npu_session *sess,
 
     pthread_mutex_lock(&sess->lock);
     for (i = 0u; i < XRING_NPU_MAX_JOBS; i++) {
-        if (sess->jobs[i].active && sess->jobs[i].info.state == XRING_NPU_JOB_QUEUED) {
-            sess->jobs[i].info.state = XRING_NPU_JOB_CANCELLED;
-            sess->jobs[i].info.status_err = -ECANCELED;
-            sess->jobs[i].info.complete_ms = sess_now_ms(sess);
+        struct npu_job_slot *j = &sess->jobs[i];
+        if (!j->active)
+            continue;
+        if (j->info.state == XRING_NPU_JOB_QUEUED) {
+            /* Pure local cancel for unsubmitted queued jobs (zero PID-wide CANCEL_PID). */
+            j->cancel_state = XRING_NPU_CANCEL_CONFIRMED;
+            j->cancel_err = 0;
+            j->info.cancel_state = j->cancel_state;
+            j->info.cancel_err = 0;
+            j->info.hw_submitted = false;
+            j->info.state = XRING_NPU_JOB_CANCELLED;
+            j->info.status_err = -ECANCELED;
+            j->info.complete_ms = sess_now_ms(sess);
             sess->jobs_cancelled++;
-            release_job_refs_locked(sess, &sess->jobs[i]);
+            release_job_refs_locked(sess, j);
             cnt++;
+        } else if (j->info.state == XRING_NPU_JOB_RUNNING ||
+                   (j->hw_submitted && j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE)) {
+            /*
+             * P1-18 (B4): Select BOTH never-cancelled jobs (CANCEL_NONE) AND
+             * unconfirmed / failed-retryable jobs so a second cancel_all cleanly retries.
+             */
+            bool eligible = (j->cancel_state == XRING_NPU_CANCEL_NONE ||
+                             j->cancel_state == XRING_NPU_CANCEL_FAILED_RETRYABLE ||
+                             (j->cancel_state == XRING_NPU_CANCEL_REQUESTED && j->hw_submitted));
+            if (!eligible || j->hw_cancel_busy)
+                continue;
+            if (j->hw_submitted && sess->powered_on && sess->rpmsg_fd >= 0 && !sess->closing) {
+                j->cancel_state = XRING_NPU_CANCEL_SENDING;
+                j->hw_cancel_busy = true;
+                j->info.cancel_state = j->cancel_state;
+                cancel_jids[hw_cnt] = j->info.job_id;
+                cancel_tids[hw_cnt] = j->hw_task_id;
+                hw_cnt++;
+            } else if (j->cancel_state == XRING_NPU_CANCEL_NONE) {
+                j->cancel_state = XRING_NPU_CANCEL_REQUESTED;
+                j->info.cancel_state = j->cancel_state;
+                cnt++;
+            }
         }
     }
-    if (cnt > 0u && sess->rpmsg_fd >= 0 && sess->powered_on) {
-        struct xring_npu_cancel_all_stream_msg cmsg;
-        uint32_t pid = (uint32_t)getpid();
-        xring_npu_cancel_msg_init(&cmsg, pid, pid, pid);
-        (void)sess->ops.write_fn(sess->ops.user_ctx, sess->rpmsg_fd, &cmsg, sizeof(cmsg));
+    if (hw_cnt > 0u) {
+        ctrl_fd = sess->rpmsg_fd;
+        sess->active_hw_ops++;
     }
     pthread_mutex_unlock(&sess->lock);
 
+    if (hw_cnt > 0u) {
+        int crcs[XRING_NPU_MAX_JOBS];
+        memset(crcs, 0, sizeof(crcs));
+        for (i = 0u; i < hw_cnt; i++) {
+            int crc = rpmsg_send_cancel_task_unlocked(sess, ctrl_fd, cancel_tids[i], NULL);
+            crcs[i] = crc;
+            if (crc != 0 && first_err == 0)
+                first_err = crc;
+        }
+        pthread_mutex_lock(&sess->lock);
+        for (i = 0u; i < hw_cnt; i++) {
+            struct npu_job_slot *j = find_job_locked(sess, cancel_jids[i]);
+            if (j) {
+                j->hw_cancel_busy = false;
+                if (crcs[i] == 0) {
+                    j->cancel_state = XRING_NPU_CANCEL_CONFIRMED;
+                    j->cancel_err = 0;
+                    j->hw_submitted = false;
+                    cnt++;
+                } else {
+                    j->cancel_state = XRING_NPU_CANCEL_FAILED_RETRYABLE;
+                    j->cancel_err = crcs[i];
+                }
+                j->info.cancel_state = j->cancel_state;
+                j->info.cancel_err = j->cancel_err;
+                j->info.hw_submitted = j->hw_submitted;
+            }
+        }
+        hw_op_release_locked(sess);
+        pthread_mutex_unlock(&sess->lock);
+    }
+
     if (out_cancelled)
         *out_cancelled = cnt;
-    return 0;
+    return first_err;
 }
 
 XRING_NPU_API int xring_npu_job_query(struct xring_npu_session *sess,
@@ -4284,6 +5697,9 @@ XRING_NPU_API int xring_npu_job_query(struct xring_npu_session *sess,
         pthread_mutex_unlock(&sess->lock);
         return -ENOENT;
     }
+    j->info.cancel_state = j->cancel_state;
+    j->info.cancel_err = j->cancel_err;
+    j->info.hw_submitted = j->hw_submitted;
     *out_info = j->info;
     pthread_mutex_unlock(&sess->lock);
     return 0;
@@ -4407,13 +5823,52 @@ static int dmabuf_sync_locked(struct xring_npu_session *sess,
                               XRING_NPU_IOC_DMA_BUF_SYNC, &sy);
 }
 
+static int dmabuf_write_sync_begin_locked(struct xring_npu_session *sess,
+                                          int32_t dmabuf_fd,
+                                          bool *started)
+{
+    int rc;
+
+    if (!started || dmabuf_fd < 0)
+        return -EINVAL;
+    rc = dmabuf_sync_locked(sess, dmabuf_fd,
+                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    if (rc == 0)
+        *started = true;
+    return rc;
+}
+
+static int dmabuf_write_sync_end_locked(struct xring_npu_session *sess,
+                                        int32_t dmabuf_fd,
+                                        bool *started)
+{
+    if (!started || !(*started) || dmabuf_fd < 0)
+        return 0;
+    *started = false;
+    return dmabuf_sync_locked(sess, dmabuf_fd,
+                              XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+}
+
 static int dmabuf_free_locked(struct xring_npu_session *sess,
                               struct xring_npu_dmabuf *buf)
 {
+    uint32_t i;
     int rc = 0;
 
     if (!buf)
         return -EINVAL;
+    /* P1-16: refuse to free/close a DMA-BUF backing still mapped or quarantined. */
+    if (buf->fd >= 0) {
+        for (i = 0u; i < XRING_NPU_MAX_BUF_SLOTS; i++) {
+            if (sess->bufs[i].active &&
+                sess->bufs[i].info.buf_type == (uint32_t)XRING_NPU_HPC_MEM_BUF_DMA &&
+                sess->bufs[i].info.fd == buf->fd) {
+                if (sess->bufs[i].quarantined && sess->bufs[i].unmap_err < 0)
+                    return sess->bufs[i].unmap_err;
+                return -EBUSY;
+            }
+        }
+    }
     if (buf->cpu_ptr != NULL && buf->size > 0u && sess->ops.munmap_fn) {
         int urc = sess->ops.munmap_fn(sess->ops.user_ctx, buf->cpu_ptr, (size_t)buf->size);
         if (rc == 0 && urc != 0)
@@ -4489,17 +5944,28 @@ XRING_NPU_API int xring_npu_session_set_power_mode(struct xring_npu_session *ses
         return -EINVAL;
 
     pthread_mutex_lock(&sess->lock);
+    if (sess->closing) {
+        pthread_mutex_unlock(&sess->lock);
+        return -ENODEV;
+    }
     rc = ensure_powered_locked(sess);
     if (rc == 0) {
+        int ctrl_fd = sess->rpmsg_fd;
+        sess->active_hw_ops++;
+        pthread_mutex_unlock(&sess->lock);
+
         memset(&req, 0, sizeof(req));
         xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
                                  XRING_NPU_RPMSG_CMD_SET_POWER_MODE,
-                                 rpmsg_alloc_msg_id_locked(sess));
+                                 rpmsg_alloc_msg_id(sess));
         req.power_mode = power_mode;
-        rc = rpmsg_transact_locked(sess, sess->rpmsg_fd, &req, sizeof(req),
-                                   &rsp, sizeof(rsp), &rsp_hdr);
+        rc = rpmsg_transact_ctrl_unlocked(sess, ctrl_fd, &req, sizeof(req),
+                                          &rsp, sizeof(rsp), &rsp_hdr);
         if (rc == 0 && out_power_state)
             *out_power_state = rsp.power_state;
+
+        pthread_mutex_lock(&sess->lock);
+        hw_op_release_locked(sess);
     }
     pthread_mutex_unlock(&sess->lock);
     return rc;
@@ -4520,16 +5986,27 @@ XRING_NPU_API int xring_npu_session_release_freq(struct xring_npu_session *sess,
         return -EINVAL;
 
     pthread_mutex_lock(&sess->lock);
+    if (sess->closing) {
+        pthread_mutex_unlock(&sess->lock);
+        return -ENODEV;
+    }
     rc = ensure_powered_locked(sess);
     if (rc == 0) {
+        int ctrl_fd = sess->rpmsg_fd;
+        sess->active_hw_ops++;
+        pthread_mutex_unlock(&sess->lock);
+
         memset(&req, 0, sizeof(req));
         xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
                                  XRING_NPU_RPMSG_CMD_RELEASE_FREQ,
-                                 rpmsg_alloc_msg_id_locked(sess));
+                                 rpmsg_alloc_msg_id(sess));
         req.ddr_freq = ddr_freq;
         req.npu_freq = npu_freq;
-        rc = rpmsg_transact_locked(sess, sess->rpmsg_fd, &req, sizeof(req),
-                                   &rsp, sizeof(rsp), &rsp_hdr);
+        rc = rpmsg_transact_ctrl_unlocked(sess, ctrl_fd, &req, sizeof(req),
+                                          &rsp, sizeof(rsp), &rsp_hdr);
+
+        pthread_mutex_lock(&sess->lock);
+        hw_op_release_locked(sess);
     }
     pthread_mutex_unlock(&sess->lock);
     return rc;
@@ -4544,7 +6021,7 @@ XRING_NPU_API int xring_npu_session_release_all(struct xring_npu_session *sess)
     struct xring_npu_buf_info bm;
     uint32_t pid = (uint32_t)getpid();
     uint32_t tid = current_tid_u32();
-    bool mapped = false;
+    bool db_write_started = false;
     int rc;
 
     if (!sess)
@@ -4555,6 +6032,15 @@ XRING_NPU_API int xring_npu_session_release_all(struct xring_npu_session *sess)
     memset(&bm, 0, sizeof(bm));
 
     pthread_mutex_lock(&sess->lock);
+    if (sess->closing) {
+        pthread_mutex_unlock(&sess->lock);
+        return -ENODEV;
+    }
+    if (sess->tainted) {
+        rc = session_taint_error_locked(sess);
+        pthread_mutex_unlock(&sess->lock);
+        return rc;
+    }
     rc = ensure_powered_locked(sess);
     if (rc == 0) {
         /*
@@ -4568,36 +6054,44 @@ XRING_NPU_API int xring_npu_session_release_all(struct xring_npu_session *sess)
             rc = buf_map_dmabuf_locked(sess, db.fd, db.size,
                                        XRING_NPU_MAP_FLAG_ALL, XRING_NPU_IOMMU_PROT_DEFAULT,
                                        true, &bm);
-            if (rc == 0)
-                mapped = true;
         }
         if (rc == 0)
-            rc = dmabuf_sync_locked(sess, db.fd,
-                                    XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+            rc = dmabuf_write_sync_begin_locked(sess, db.fd, &db_write_started);
         if (rc == 0) {
             memset(db.cpu_ptr, 0, 8u);
-            rc = dmabuf_sync_locked(sess, db.fd,
-                                    XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+            rc = dmabuf_write_sync_end_locked(sess, db.fd, &db_write_started);
         }
         if (rc == 0) {
+            int ctrl_fd = sess->rpmsg_fd;
+            pin_buf_handle_locked(sess, bm.handle, +1);
+            sess->active_hw_ops++;
+            pthread_mutex_unlock(&sess->lock);
+
             memset(&req, 0, sizeof(req));
             xring_npu_rpmsg_hdr_init(&req.header, pid, tid,
                                      XRING_NPU_RPMSG_CMD_RELEASE_ALL,
-                                     rpmsg_alloc_msg_id_locked(sess));
+                                     rpmsg_alloc_msg_id(sess));
             req.payload[0] = bm.mcu_da;
             req.payload[1] = 8u; /* [task_cnt=0, stream_cnt=0] */
             req.payload[2] = (uint32_t)bm.mcu_sid;
             req.payload[3] = (uint32_t)bm.mcu_ssid;
-            rc = rpmsg_transact_locked(sess, sess->rpmsg_fd, &req, sizeof(req),
-                                       &rsp, sizeof(rsp), &rsp_hdr);
+            rc = rpmsg_transact_ctrl_unlocked(sess, ctrl_fd, &req, sizeof(req),
+                                              &rsp, sizeof(rsp), &rsp_hdr);
+
+            pthread_mutex_lock(&sess->lock);
+            pin_buf_handle_locked(sess, bm.handle, -1);
+            hw_op_release_locked(sess);
         }
-        if (mapped) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, bm.handle);
-            if (sl)
-                (void)unmap_slot_locked(sess, sl);
+        if (db_write_started) {
+            int erc = dmabuf_write_sync_end_locked(sess, db.fd, &db_write_started);
+            if (rc == 0 && erc != 0)
+                rc = erc;
         }
-        if (db.fd >= 0)
-            (void)dmabuf_free_locked(sess, &db);
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &bm.handle, &db);
+            if (rc == 0 && urc != 0)
+                rc = urc;
+        }
     }
     pthread_mutex_unlock(&sess->lock);
     return rc;
@@ -5054,10 +6548,15 @@ static int parse_cmd_bundle_strict(const uint8_t *buf, size_t len,
         return -EBADMSG;
     if (hdr.subtask_count == 0u || hdr.subtask_count > XRING_NPU_CMD_BUNDLE_MAX_SUBTASKS)
         return -EBADMSG;
-    if (hdr.io_patch_count > XRING_NPU_CMD_BUNDLE_MAX_PATCHES)
+    if (hdr.input_count == 0u || hdr.input_count > XRING_NPU_NBG_MAX_TENSORS ||
+        hdr.output_count == 0u || hdr.output_count > XRING_NPU_NBG_MAX_TENSORS)
         return -EBADMSG;
     if (hdr.input_count != nbg->input_count || hdr.output_count != nbg->output_count)
         return -EINVAL;
+    if (hdr.io_patch_count == 0u ||
+        hdr.io_patch_count > XRING_NPU_CMD_BUNDLE_MAX_PATCHES ||
+        (uint64_t)hdr.io_patch_count < (uint64_t)hdr.input_count + (uint64_t)hdr.output_count)
+        return -EBADMSG;
 
     tables_end = (uint64_t)sizeof(hdr) +
                  (uint64_t)hdr.cmd_seg_count * sizeof(struct xring_npu_cmd_bundle_seg) +
@@ -5124,6 +6623,35 @@ static int parse_cmd_bundle_strict(const uint8_t *buf, size_t len,
                 return -EBADMSG;
             if (ips[i].transformed > XRING_NPU_IOPATCH_TRANSFORM_SHIFT6)
                 return -EBADMSG;
+        }
+
+        /* Require subtask-referenced io_patches to cover EVERY input and output tensor. */
+        {
+            bool in_covered[XRING_NPU_NBG_MAX_TENSORS];
+            bool out_covered[XRING_NPU_NBG_MAX_TENSORS];
+            uint32_t p;
+
+            memset(in_covered, 0, sizeof(in_covered));
+            memset(out_covered, 0, sizeof(out_covered));
+            for (i = 0u; i < hdr.subtask_count; i++) {
+                for (p = 0u; p < sts[i].io_patch_count; p++) {
+                    const struct xring_npu_cmd_bundle_iopatch *ip =
+                        &ips[sts[i].io_patch_start + p];
+                    bool is_in = (ip->type == 0u || ip->type == XRING_NPU_IOPATCH_TYPE_INPUT);
+                    if (is_in)
+                        in_covered[ip->tensor_index] = true;
+                    else
+                        out_covered[ip->tensor_index] = true;
+                }
+            }
+            for (i = 0u; i < hdr.input_count; i++) {
+                if (!in_covered[i])
+                    return -EBADMSG;
+            }
+            for (i = 0u; i < hdr.output_count; i++) {
+                if (!out_covered[i])
+                    return -EBADMSG;
+            }
         }
     }
 
@@ -5247,14 +6775,19 @@ struct hw_bundle_ctx {
 
     struct xring_npu_dmabuf   in_db[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info in_map[XRING_NPU_NBG_MAX_TENSORS];
+    bool                      in_write_started[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_dmabuf   out_db[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info out_map[XRING_NPU_NBG_MAX_TENSORS];
+    bool                      out_write_started[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_dmabuf   seg_db[XRING_NPU_CMD_BUNDLE_MAX_SEGS];
     struct xring_npu_buf_info seg_map[XRING_NPU_CMD_BUNDLE_MAX_SEGS];
+    bool                      seg_write_started[XRING_NPU_CMD_BUNDLE_MAX_SEGS];
     struct xring_npu_dmabuf   patchio_db;
     struct xring_npu_buf_info patchio_map;
+    bool                      patchio_write_started;
     struct xring_npu_dmabuf   ntd_db;
     struct xring_npu_buf_info ntd_map;
+    bool                      ntd_write_started;
 
     uint32_t in_vip_das[XRING_NPU_NBG_MAX_TENSORS];
     uint32_t out_vip_das[XRING_NPU_NBG_MAX_TENSORS];
@@ -5342,6 +6875,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
 
     pthread_mutex_lock(&sess->lock);
 
+    if (sess->tainted) {
+        rc = session_taint_error_locked(sess);
+        goto cleanup_locked;
+    }
+
     rc = ensure_powered_locked(sess);
     if (rc != 0)
         goto cleanup_locked;
@@ -5377,13 +6915,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                    true, &ctx->in_map[i]);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->in_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         memcpy(ctx->in_db[i].cpu_ptr, req->inputs[i].in_data, req->inputs[i].in_len);
-        rc = dmabuf_sync_locked(sess, ctx->in_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         ctx->in_vip_das[i] = ctx->in_map[i].vip_da;
@@ -5399,13 +6935,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                    true, &ctx->out_map[i]);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         memset(ctx->out_db[i].cpu_ptr, 0, ctx->out_db[i].size);
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         ctx->out_vip_das[i] = ctx->out_map[i].vip_da;
@@ -5424,13 +6958,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                    true, &ctx->seg_map[i]);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->seg_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->seg_db[i].fd, &ctx->seg_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         memcpy(ctx->seg_db[i].cpu_ptr, seg_src, ctx->bsegs[i].payload_len);
-        rc = dmabuf_sync_locked(sess, ctx->seg_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->seg_db[i].fd, &ctx->seg_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         ctx->seg_mcu_vas[i] = ctx->seg_map[i].mcu_da;
@@ -5460,16 +6992,14 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                    true, &ctx->patchio_map);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->patchio_db.fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
         if (rc != 0)
             goto cleanup_locked;
         rc = xring_npu_patchio_serialize(&pio_net, 1u, (uint8_t *)ctx->patchio_db.cpu_ptr,
                                          ctx->patchio_db.size, &patchio_raw, &patchio_aligned);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->patchio_db.fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
         if (rc != 0)
             goto cleanup_locked;
     }
@@ -5564,8 +7094,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                true, &ctx->ntd_map);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->ntd_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_begin_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
     if (rc != 0)
         goto cleanup_locked;
     rc = xring_npu_ntd_serialize(&ntd_spec, ctx->ntd_map.mcu_da,
@@ -5573,8 +7102,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
                                  &ntd_raw, &ntd_aligned);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->ntd_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
     if (rc != 0)
         goto cleanup_locked;
 
@@ -5595,7 +7123,36 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
     r4p.vtd_patchio_va = use_patchio ? ctx->patchio_map.mcu_da : 0u;
     r4p.vtd_patchio_len = use_patchio ? patchio_aligned : 0u;
 
-    rc = rpmsg_exec_4phase_locked(sess, &r4p, &r4o);
+    {
+        int ctrl_fd = sess->rpmsg_fd;
+        if (sess->closing || !sess->powered_on || ctrl_fd < 0) {
+            rc = -ENODEV;
+        } else {
+            for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
+                pin_buf_handle_locked(sess, ctx->in_map[i].handle, +1);
+                pin_buf_handle_locked(sess, ctx->out_map[i].handle, +1);
+            }
+            for (i = 0u; i < XRING_NPU_CMD_BUNDLE_MAX_SEGS; i++)
+                pin_buf_handle_locked(sess, ctx->seg_map[i].handle, +1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, +1);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, +1);
+            sess->active_hw_ops++;
+            pthread_mutex_unlock(&sess->lock);
+
+            rc = rpmsg_exec_4phase_unlocked(sess, ctrl_fd, &r4p, 0u, &r4o);
+
+            pthread_mutex_lock(&sess->lock);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, -1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, -1);
+            for (i = 0u; i < XRING_NPU_CMD_BUNDLE_MAX_SEGS; i++)
+                pin_buf_handle_locked(sess, ctx->seg_map[i].handle, -1);
+            for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
+                pin_buf_handle_locked(sess, ctx->out_map[i].handle, -1);
+                pin_buf_handle_locked(sess, ctx->in_map[i].handle, -1);
+            }
+            hw_op_release_locked(sess);
+        }
+    }
     if (out_res) {
         out_res->stream_id = r4o.stream_id;
         out_res->task_id = r4o.task_id;
@@ -5613,15 +7170,32 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
     if (rc != 0)
         goto cleanup_locked;
 
-    /* 7. Post-inference SYNC_START on outputs and read back exact tensor bytes. */
-    for (i = 0u; i < req->num_outputs; i++) {
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ);
-        if (rc != 0)
+    /* 7. Post-inference SYNC_START/END on outputs and strict error propagation (P1-15). */
+    {
+        int read_rc = 0;
+        for (i = 0u; i < req->num_outputs; i++) {
+            int src = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
+                                         XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ);
+            if (src != 0) {
+                if (read_rc == 0)
+                    read_rc = src;
+                break;
+            }
+            memcpy(req->outputs[i].out_data, ctx->out_db[i].cpu_ptr, req->outputs[i].out_len);
+            {
+                int erc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
+                                             XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+                if (erc != 0) {
+                    if (read_rc == 0)
+                        read_rc = erc;
+                    break;
+                }
+            }
+        }
+        if (read_rc != 0) {
+            rc = read_rc;
             goto cleanup_locked;
-        memcpy(req->outputs[i].out_data, ctx->out_db[i].cpu_ptr, req->outputs[i].out_len);
-        (void)dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                 XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+        }
     }
 
     sess->jobs_completed++;
@@ -5629,41 +7203,51 @@ XRING_NPU_API int xring_npu_session_exec_hw_bundle(
     rc = 0;
 
 cleanup_locked:
-    if (ctx->ntd_map.handle != 0u) {
-        struct npu_buf_slot *sl = find_buf_locked(sess, ctx->ntd_map.handle);
-        if (sl) (void)unmap_slot_locked(sess, sl);
+    if (ctx->ntd_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
     }
-    if (ctx->ntd_db.fd >= 0)
-        (void)dmabuf_free_locked(sess, &ctx->ntd_db);
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->ntd_map.handle, &ctx->ntd_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
 
-    if (ctx->patchio_map.handle != 0u) {
-        struct npu_buf_slot *sl = find_buf_locked(sess, ctx->patchio_map.handle);
-        if (sl) (void)unmap_slot_locked(sess, sl);
+    if (ctx->patchio_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
     }
-    if (ctx->patchio_db.fd >= 0)
-        (void)dmabuf_free_locked(sess, &ctx->patchio_db);
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->patchio_map.handle, &ctx->patchio_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
 
     for (i = 0u; i < XRING_NPU_CMD_BUNDLE_MAX_SEGS; i++) {
-        if (ctx->seg_map[i].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->seg_map[i].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        if (ctx->seg_write_started[i]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->seg_db[i].fd, &ctx->seg_write_started[i]);
+            if (rc == 0 && erc != 0) rc = erc;
         }
-        if (ctx->seg_db[i].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->seg_db[i]);
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->seg_map[i].handle, &ctx->seg_db[i]);
+            if (rc == 0 && urc != 0) rc = urc;
+        }
     }
     for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
-        if (ctx->out_map[i].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->out_map[i].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        if (ctx->out_write_started[i]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
+            if (rc == 0 && erc != 0) rc = erc;
         }
-        if (ctx->out_db[i].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->out_db[i]);
-        if (ctx->in_map[i].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->in_map[i].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->out_map[i].handle, &ctx->out_db[i]);
+            if (rc == 0 && urc != 0) rc = urc;
         }
-        if (ctx->in_db[i].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->in_db[i]);
+        if (ctx->in_write_started[i]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
+            if (rc == 0 && erc != 0) rc = erc;
+        }
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->in_map[i].handle, &ctx->in_db[i]);
+            if (rc == 0 && urc != 0) rc = urc;
+        }
     }
 
     pthread_mutex_unlock(&sess->lock);
@@ -5681,14 +7265,19 @@ struct hw_nbg_ctx {
 
     struct xring_npu_dmabuf   in_db[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info in_map[XRING_NPU_NBG_MAX_TENSORS];
+    bool                      in_write_started[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_dmabuf   out_db[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_buf_info out_map[XRING_NPU_NBG_MAX_TENSORS];
+    bool                      out_write_started[XRING_NPU_NBG_MAX_TENSORS];
     struct xring_npu_dmabuf   role_db[XRING_NPU_VIP_ROLE_COUNT];
     struct xring_npu_buf_info role_map[XRING_NPU_VIP_ROLE_COUNT];
+    bool                      role_write_started[XRING_NPU_VIP_ROLE_COUNT];
     struct xring_npu_dmabuf   patchio_db;
     struct xring_npu_buf_info patchio_map;
+    bool                      patchio_write_started;
     struct xring_npu_dmabuf   ntd_db;
     struct xring_npu_buf_info ntd_map;
+    bool                      ntd_write_started;
 
     uint32_t in_vip_das[XRING_NPU_NBG_MAX_TENSORS];
     uint32_t out_vip_das[XRING_NPU_NBG_MAX_TENSORS];
@@ -5704,6 +7293,353 @@ struct hw_nbg_ctx {
     uint32_t                     *ip_src_arrs[XRING_NPU_NTD_MAX_IOPATCHES];
     uint32_t                     *ip_xfm_arrs[XRING_NPU_NTD_MAX_IOPATCHES];
 };
+
+static int exec_linked_nbg_mapped_locked(struct xring_npu_session *sess,
+                                         const uint8_t *nbg_buf,
+                                         size_t nbg_len,
+                                         const struct xring_npu_vip_link_opts *link_opts,
+                                         uint32_t priority,
+                                         uint32_t ddr_freq,
+                                         uint32_t num_inputs,
+                                         const uint32_t *in_vip_das,
+                                         uint32_t num_outputs,
+                                         const uint32_t *out_vip_das,
+                                         uint32_t opt_job_id,
+                                         struct rpmsg_4phase_out *out_r4)
+{
+    struct hw_nbg_ctx *ctx = NULL;
+    struct xring_npu_vip_link_opts lopts;
+    struct xring_npu_vip_buf_addrs addrs;
+    struct xring_npu_patchio_net pio_net;
+    struct xring_npu_ntd_cmd_para_spec cp_spec;
+    struct xring_npu_vtd_spec vtd_spec;
+    struct xring_npu_subtask_spec st_spec;
+    struct xring_npu_ntd_spec ntd_spec;
+    struct rpmsg_4phase_params r4p;
+    uint32_t role_req_sizes[XRING_NPU_VIP_ROLE_COUNT];
+    uint32_t active_roles = 0u;
+    uint32_t cp_num = 0u;
+    uint32_t patchio_raw = 0u, patchio_aligned = 0u;
+    uint32_t ntd_raw = 0u, ntd_aligned = 0u;
+    uint32_t i, r, g;
+    int rc;
+
+    if (out_r4)
+        memset(out_r4, 0, sizeof(*out_r4));
+    if (!sess || !nbg_buf || nbg_len == 0u || !in_vip_das || !out_vip_das || !out_r4)
+        return -EINVAL;
+    if (num_inputs == 0u || num_inputs > XRING_NPU_NBG_MAX_TENSORS ||
+        num_outputs == 0u || num_outputs > XRING_NPU_NBG_MAX_TENSORS)
+        return -ENOTSUP;
+
+    ctx = (struct hw_nbg_ctx *)calloc(1u, sizeof(*ctx));
+    if (!ctx)
+        return -ENOMEM;
+
+    for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
+        ctx->in_db[i].fd = -1;
+        ctx->out_db[i].fd = -1;
+    }
+    for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++)
+        ctx->role_db[r].fd = -1;
+    ctx->patchio_db.fd = -1;
+    ctx->ntd_db.fd = -1;
+
+    memset(&lopts, 0, sizeof(lopts));
+    if (link_opts)
+        lopts = *link_opts;
+    if (lopts.hw_cfg)
+        ctx->hw_cfg = *lopts.hw_cfg;
+    else
+        xring_npu_vip_hw_cfg_o1_default(&ctx->hw_cfg);
+    lopts.hw_cfg = &ctx->hw_cfg;
+
+    rc = xring_npu_vip_calc_sizes(nbg_buf, nbg_len, &ctx->hw_cfg,
+                                  lopts.flags, &ctx->nbg_info, &ctx->sizes);
+    if (rc != 0)
+        goto cleanup;
+
+    if (num_inputs != ctx->nbg_info.input_count ||
+        num_outputs != ctx->nbg_info.output_count) {
+        rc = -EINVAL;
+        goto cleanup;
+    }
+
+    role_req_sizes[XRING_NPU_VIP_ROLE_CMD_MEM] = ctx->sizes.cmd_mem_size;
+    role_req_sizes[XRING_NPU_VIP_ROLE_INIT_STATES] = ctx->sizes.init_states_size;
+    role_req_sizes[XRING_NPU_VIP_ROLE_COEFF_HDR] = ctx->sizes.coeff_hdr_size;
+    role_req_sizes[XRING_NPU_VIP_ROLE_COEFF_MEM] = ctx->sizes.coeff_mem_size;
+    role_req_sizes[XRING_NPU_VIP_ROLE_MEM_POOL] = ctx->sizes.pool_size;
+    role_req_sizes[XRING_NPU_VIP_ROLE_PPU] = ctx->sizes.ppu_size;
+    for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
+        if (role_req_sizes[r] > 0u)
+            active_roles++;
+    }
+
+    if (sess->active_buffers + active_roles + 2u > XRING_NPU_MAX_BUF_SLOTS) {
+        rc = -ENOSPC;
+        goto cleanup;
+    }
+
+    /* 1. Allocate and SMMU-map (0x7) all non-empty VIP linker role buffers. */
+    memset(&addrs, 0, sizeof(addrs));
+    for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
+        if (role_req_sizes[r] == 0u)
+            continue;
+        rc = dmabuf_alloc_locked(sess, role_req_sizes[r], &ctx->role_db[r]);
+        if (rc != 0)
+            goto cleanup;
+        rc = buf_map_dmabuf_locked(sess, ctx->role_db[r].fd, ctx->role_db[r].size,
+                                   XRING_NPU_MAP_FLAG_ALL, XRING_NPU_IOMMU_PROT_DEFAULT,
+                                   true, &ctx->role_map[r]);
+        if (rc != 0)
+            goto cleanup;
+        addrs.vip_da[r] = ctx->role_map[r].vip_da;
+        addrs.mcu_va[r] = ctx->role_map[r].mcu_da;
+
+        ctx->cp_mcu_vas[cp_num] = ctx->role_map[r].mcu_da;
+        ctx->cp_sizes[cp_num] = (uint32_t)ctx->role_db[r].size;
+        ctx->cp_mcu_sids[cp_num] = ctx->role_map[r].mcu_sid;
+        ctx->cp_mcu_ssids[cp_num] = ctx->role_map[r].mcu_ssid;
+        ctx->cp_npu_sids[cp_num] = ctx->role_map[r].vip_sid;
+        ctx->cp_npu_ssids[cp_num] = ctx->role_map[r].vip_ssid;
+        cp_num++;
+    }
+
+    /* 2. Link bare VPMN .nb with real mapped device addresses and flush role DMA-BUFs. */
+    rc = xring_npu_vip_link_nbg(nbg_buf, nbg_len, &addrs, &lopts, &ctx->link_res);
+    if (rc != 0)
+        goto cleanup;
+
+    for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
+        if (role_req_sizes[r] == 0u)
+            continue;
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
+        if (rc != 0)
+            goto cleanup;
+        memset(ctx->role_db[r].cpu_ptr, 0, ctx->role_db[r].size);
+        if (r != XRING_NPU_VIP_ROLE_MEM_POOL)
+            memcpy(ctx->role_db[r].cpu_ptr, ctx->link_res.bufs[r], ctx->link_res.buf_sizes[r]);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
+        if (rc != 0)
+            goto cleanup;
+    }
+
+    /* 3. Serialize and flush PatchIO DMA-BUF referencing caller zero-copy tensor vip_das. */
+    memset(&pio_net, 0, sizeof(pio_net));
+    pio_net.in_cnt = num_inputs;
+    pio_net.in_vip_da = in_vip_das;
+    pio_net.out_cnt = num_outputs;
+    pio_net.out_vip_da = out_vip_das;
+
+    rc = xring_npu_patchio_serialize(&pio_net, 1u, NULL, 0u, &patchio_raw, &patchio_aligned);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_alloc_locked(sess, patchio_aligned, &ctx->patchio_db);
+    if (rc != 0)
+        goto cleanup;
+    rc = buf_map_dmabuf_locked(sess, ctx->patchio_db.fd, ctx->patchio_db.size,
+                               XRING_NPU_MAP_FLAG_ALL, XRING_NPU_IOMMU_PROT_DEFAULT,
+                               true, &ctx->patchio_map);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_write_sync_begin_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
+    if (rc != 0)
+        goto cleanup;
+    rc = xring_npu_patchio_serialize(&pio_net, 1u, (uint8_t *)ctx->patchio_db.cpu_ptr,
+                                     ctx->patchio_db.size, &patchio_raw, &patchio_aligned);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
+    if (rc != 0)
+        goto cleanup;
+
+    /* 4. Build, serialize, relocate, and flush real NTD/VTD/Subtask/PatchIO descriptor DMA-BUF. */
+    if (ctx->link_res.io_group_count > XRING_NPU_NTD_MAX_IOPATCHES) {
+        rc = -ENOSPC;
+        goto cleanup;
+    }
+    for (g = 0u; g < ctx->link_res.io_group_count; g++) {
+        const struct xring_npu_vip_io_group *grp = &ctx->link_res.io_groups[g];
+        uint32_t k;
+        if (grp->hit_count == 0u || grp->hit_count > XRING_NPU_NTD_MAX_PATCH_ITEMS) {
+            rc = -ENOSPC;
+            goto cleanup;
+        }
+        ctx->ip_off_arrs[g] = (uint32_t *)calloc(grp->hit_count, sizeof(uint32_t));
+        ctx->ip_src_arrs[g] = (uint32_t *)calloc(grp->hit_count, sizeof(uint32_t));
+        ctx->ip_xfm_arrs[g] = (uint32_t *)calloc(grp->hit_count, sizeof(uint32_t));
+        if (!ctx->ip_off_arrs[g] || !ctx->ip_src_arrs[g] || !ctx->ip_xfm_arrs[g]) {
+            rc = -ENOMEM;
+            goto cleanup;
+        }
+        for (k = 0u; k < grp->hit_count; k++) {
+            ctx->ip_off_arrs[g][k] = grp->hits[k].mcu_va;
+            ctx->ip_src_arrs[g][k] = grp->hits[k].src_offset;
+            ctx->ip_xfm_arrs[g][k] = grp->hits[k].transformed;
+        }
+        ctx->ip_specs[g].type = grp->type;
+        ctx->ip_specs[g].index = grp->tensor_index;
+        ctx->ip_specs[g].size_align64 = grp->size_align64;
+        ctx->ip_specs[g].count = grp->hit_count;
+        ctx->ip_specs[g].offsets = ctx->ip_off_arrs[g];
+        ctx->ip_specs[g].src_offsets = ctx->ip_src_arrs[g];
+        ctx->ip_specs[g].transformed = ctx->ip_xfm_arrs[g];
+    }
+
+    memset(&st_spec, 0, sizeof(st_spec));
+    for (g = 0u; g < 3u; g++) {
+        st_spec.cmd_desc[g].id_or_addr = ctx->link_res.subtask.cmd_desc[g].id_or_addr;
+        st_spec.cmd_desc[g].physical_vip_da = ctx->link_res.subtask.cmd_desc[g].physical_vip_da;
+        st_spec.cmd_desc[g].size = ctx->link_res.subtask.cmd_desc[g].size;
+        st_spec.cmd_desc[g].patch_cnt = ctx->link_res.subtask.cmd_desc[g].patch_cnt;
+    }
+    st_spec.cmd_desc[2].patch_cnt = ctx->link_res.patch16_count;
+    if (ctx->link_res.patch16_count > 0u) {
+        st_spec.cmd_desc[2].patch_bytes = (const uint8_t *)ctx->link_res.patch16;
+        st_spec.cmd_desc[2].patch_bytes_len = ctx->link_res.patch16_count * 16u;
+    }
+    st_spec.flags = ctx->link_res.subtask.flags;
+    st_spec.io_patch_count = ctx->link_res.io_group_count;
+    st_spec.io_patches = (ctx->link_res.io_group_count > 0u) ? ctx->ip_specs : NULL;
+
+    memset(&cp_spec, 0, sizeof(cp_spec));
+    cp_spec.num = cp_num;
+    cp_spec.mcu_vas = ctx->cp_mcu_vas;
+    cp_spec.sizes = ctx->cp_sizes;
+    cp_spec.mcu_sids = ctx->cp_mcu_sids;
+    cp_spec.mcu_ssids = ctx->cp_mcu_ssids;
+    cp_spec.npu_sids = ctx->cp_npu_sids;
+    cp_spec.npu_ssids = ctx->cp_npu_ssids;
+
+    memset(&vtd_spec, 0, sizeof(vtd_spec));
+    memcpy(vtd_spec.core_id, ctx->link_res.vtd.core_id, sizeof(vtd_spec.core_id));
+    vtd_spec.core_count = ctx->link_res.vtd.core_count;
+    vtd_spec.vip_sram_size = ctx->link_res.vtd.vip_sram_size;
+    vtd_spec.priority = priority;
+    vtd_spec.timeout = ctx->link_res.vtd.timeout;
+    vtd_spec.task_type = ctx->link_res.vtd.task_type;
+    vtd_spec.cycle = ctx->link_res.vtd.cycle;
+    vtd_spec.fps = ctx->link_res.vtd.fps;
+    vtd_spec.bw = ctx->link_res.vtd.bw;
+    for (g = 0u; g < 3u; g++) {
+        vtd_spec.cmd_desc[g].id_or_addr = ctx->link_res.vtd.cmd_desc[g].id_or_addr;
+        vtd_spec.cmd_desc[g].physical_vip_da = ctx->link_res.vtd.cmd_desc[g].physical_vip_da;
+        vtd_spec.cmd_desc[g].size = ctx->link_res.vtd.cmd_desc[g].size;
+        vtd_spec.cmd_desc[g].patch_cnt = ctx->link_res.vtd.cmd_desc[g].patch_cnt;
+    }
+    vtd_spec.subtask_count = 1u;
+    vtd_spec.subtasks = &st_spec;
+
+    memset(&ntd_spec, 0, sizeof(ntd_spec));
+    ntd_spec.work_mode = 0u;
+    ntd_spec.priority = priority;
+    ntd_spec.network_num = 1u;
+    ntd_spec.set_core = 0u;
+    ntd_spec.cmd_paras = &cp_spec;
+    ntd_spec.vtds = &vtd_spec;
+
+    rc = xring_npu_ntd_serialize(&ntd_spec, 0u, NULL, 0u, &ntd_raw, &ntd_aligned);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_alloc_locked(sess, ntd_aligned, &ctx->ntd_db);
+    if (rc != 0)
+        goto cleanup;
+    rc = buf_map_dmabuf_locked(sess, ctx->ntd_db.fd, ctx->ntd_db.size,
+                               XRING_NPU_MAP_FLAG_ALL, XRING_NPU_IOMMU_PROT_DEFAULT,
+                               true, &ctx->ntd_map);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_write_sync_begin_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
+    if (rc != 0)
+        goto cleanup;
+    rc = xring_npu_ntd_serialize(&ntd_spec, ctx->ntd_map.mcu_da,
+                                 (uint8_t *)ctx->ntd_db.cpu_ptr, ctx->ntd_db.size,
+                                 &ntd_raw, &ntd_aligned);
+    if (rc != 0)
+        goto cleanup;
+    rc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
+    if (rc != 0)
+        goto cleanup;
+
+    /* 5. Submit real relocated NTD + PatchIO via 4-phase RPMSG transaction. */
+    memset(&r4p, 0, sizeof(r4p));
+    r4p.ntd_mcu_va = ctx->ntd_map.mcu_da;
+    r4p.ntd_len = ntd_aligned;
+    r4p.mcu_sid = ctx->ntd_map.mcu_sid;
+    r4p.mcu_ssid = ctx->ntd_map.mcu_ssid;
+    r4p.npu_sid = ctx->ntd_map.vip_sid;
+    r4p.npu_ssid = ctx->ntd_map.vip_ssid;
+    r4p.ddr_freq = ddr_freq;
+    r4p.npu_freq = sess->voted_freq_hz / 1000000u;
+    r4p.frame_num = 1u;
+    r4p.trigger_vtd_num = 1u;
+    r4p.vtd_ids[0] = 0u;
+    r4p.patch_io_flag = 1u;
+    r4p.vtd_patchio_va = ctx->patchio_map.mcu_da;
+    r4p.vtd_patchio_len = patchio_aligned;
+
+    {
+        int ctrl_fd = sess->rpmsg_fd;
+        if (sess->closing || !sess->powered_on || ctrl_fd < 0) {
+            rc = -ENODEV;
+        } else {
+            for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++)
+                pin_buf_handle_locked(sess, ctx->role_map[r].handle, +1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, +1);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, +1);
+            sess->active_hw_ops++;
+            pthread_mutex_unlock(&sess->lock);
+
+            rc = rpmsg_exec_4phase_unlocked(sess, ctrl_fd, &r4p, opt_job_id, out_r4);
+
+            pthread_mutex_lock(&sess->lock);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, -1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, -1);
+            for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++)
+                pin_buf_handle_locked(sess, ctx->role_map[r].handle, -1);
+            hw_op_release_locked(sess);
+        }
+    }
+
+cleanup:
+    if (ctx->ntd_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
+    }
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->ntd_map.handle, &ctx->ntd_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
+
+    if (ctx->patchio_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
+    }
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->patchio_map.handle, &ctx->patchio_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
+
+    for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
+        if (ctx->role_write_started[r]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
+            if (rc == 0 && erc != 0) rc = erc;
+        }
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->role_map[r].handle, &ctx->role_db[r]);
+            if (rc == 0 && urc != 0) rc = urc;
+        }
+    }
+    for (g = 0u; g < XRING_NPU_NTD_MAX_IOPATCHES; g++) {
+        free(ctx->ip_off_arrs[g]);
+        free(ctx->ip_src_arrs[g]);
+        free(ctx->ip_xfm_arrs[g]);
+    }
+    xring_npu_vip_link_result_free(&ctx->link_res);
+    free(ctx);
+    return rc;
+}
 
 XRING_NPU_API int xring_npu_session_exec_hw_nbg(
     struct xring_npu_session *sess,
@@ -5802,6 +7738,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
 
     pthread_mutex_lock(&sess->lock);
 
+    if (sess->tainted) {
+        rc = session_taint_error_locked(sess);
+        goto cleanup_locked;
+    }
+
     rc = ensure_powered_locked(sess);
     if (rc != 0)
         goto cleanup_locked;
@@ -5830,13 +7771,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
                                    true, &ctx->in_map[i]);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->in_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         memcpy(ctx->in_db[i].cpu_ptr, req->inputs[i].in_data, req->inputs[i].in_len);
-        rc = dmabuf_sync_locked(sess, ctx->in_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         ctx->in_vip_das[i] = ctx->in_map[i].vip_da;
@@ -5852,13 +7791,11 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
                                    true, &ctx->out_map[i]);
         if (rc != 0)
             goto cleanup_locked;
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         memset(ctx->out_db[i].cpu_ptr, 0, ctx->out_db[i].size);
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
         if (rc != 0)
             goto cleanup_locked;
         ctx->out_vip_das[i] = ctx->out_map[i].vip_da;
@@ -5901,8 +7838,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
     for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
         if (role_req_sizes[r] == 0u)
             continue;
-        rc = dmabuf_sync_locked(sess, ctx->role_db[r].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_begin_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
         if (rc != 0)
             goto cleanup_locked;
         if (r == XRING_NPU_VIP_ROLE_MEM_POOL) {
@@ -5911,8 +7847,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
             memset(ctx->role_db[r].cpu_ptr, 0, ctx->role_db[r].size);
             memcpy(ctx->role_db[r].cpu_ptr, ctx->link_res.bufs[r], ctx->link_res.buf_sizes[r]);
         }
-        rc = dmabuf_sync_locked(sess, ctx->role_db[r].fd,
-                                XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+        rc = dmabuf_write_sync_end_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
         if (rc != 0)
             goto cleanup_locked;
     }
@@ -5935,16 +7870,14 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
                                true, &ctx->patchio_map);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->patchio_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_begin_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
     if (rc != 0)
         goto cleanup_locked;
     rc = xring_npu_patchio_serialize(&pio_net, 1u, (uint8_t *)ctx->patchio_db.cpu_ptr,
                                      ctx->patchio_db.size, &patchio_raw, &patchio_aligned);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->patchio_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
     if (rc != 0)
         goto cleanup_locked;
 
@@ -6045,8 +7978,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
                                true, &ctx->ntd_map);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->ntd_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_begin_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
     if (rc != 0)
         goto cleanup_locked;
     rc = xring_npu_ntd_serialize(&ntd_spec, ctx->ntd_map.mcu_da,
@@ -6054,8 +7986,7 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
                                  &ntd_raw, &ntd_aligned);
     if (rc != 0)
         goto cleanup_locked;
-    rc = dmabuf_sync_locked(sess, ctx->ntd_db.fd,
-                            XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_WRITE);
+    rc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
     if (rc != 0)
         goto cleanup_locked;
 
@@ -6076,7 +8007,36 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
     r4p.vtd_patchio_va = ctx->patchio_map.mcu_da;
     r4p.vtd_patchio_len = patchio_aligned;
 
-    rc = rpmsg_exec_4phase_locked(sess, &r4p, &r4o);
+    {
+        int ctrl_fd = sess->rpmsg_fd;
+        if (sess->closing || !sess->powered_on || ctrl_fd < 0) {
+            rc = -ENODEV;
+        } else {
+            for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
+                pin_buf_handle_locked(sess, ctx->in_map[i].handle, +1);
+                pin_buf_handle_locked(sess, ctx->out_map[i].handle, +1);
+            }
+            for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++)
+                pin_buf_handle_locked(sess, ctx->role_map[r].handle, +1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, +1);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, +1);
+            sess->active_hw_ops++;
+            pthread_mutex_unlock(&sess->lock);
+
+            rc = rpmsg_exec_4phase_unlocked(sess, ctrl_fd, &r4p, 0u, &r4o);
+
+            pthread_mutex_lock(&sess->lock);
+            pin_buf_handle_locked(sess, ctx->ntd_map.handle, -1);
+            pin_buf_handle_locked(sess, ctx->patchio_map.handle, -1);
+            for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++)
+                pin_buf_handle_locked(sess, ctx->role_map[r].handle, -1);
+            for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
+                pin_buf_handle_locked(sess, ctx->out_map[i].handle, -1);
+                pin_buf_handle_locked(sess, ctx->in_map[i].handle, -1);
+            }
+            hw_op_release_locked(sess);
+        }
+    }
     if (out_res) {
         out_res->stream_id = r4o.stream_id;
         out_res->task_id = r4o.task_id;
@@ -6094,15 +8054,32 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
     if (rc != 0)
         goto cleanup_locked;
 
-    /* 8. Post-inference cache invalidate and exact output tensor readback. */
-    for (i = 0u; i < req->num_outputs; i++) {
-        rc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ);
-        if (rc != 0)
+    /* 8. Post-inference cache invalidate and exact output tensor readback (P1-15). */
+    {
+        int read_rc = 0;
+        for (i = 0u; i < req->num_outputs; i++) {
+            int src = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
+                                         XRING_NPU_DMA_BUF_SYNC_START | XRING_NPU_DMA_BUF_SYNC_READ);
+            if (src != 0) {
+                if (read_rc == 0)
+                    read_rc = src;
+                break;
+            }
+            memcpy(req->outputs[i].out_data, ctx->out_db[i].cpu_ptr, req->outputs[i].out_len);
+            {
+                int erc = dmabuf_sync_locked(sess, ctx->out_db[i].fd,
+                                             XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+                if (erc != 0) {
+                    if (read_rc == 0)
+                        read_rc = erc;
+                    break;
+                }
+            }
+        }
+        if (read_rc != 0) {
+            rc = read_rc;
             goto cleanup_locked;
-        memcpy(req->outputs[i].out_data, ctx->out_db[i].cpu_ptr, req->outputs[i].out_len);
-        (void)dmabuf_sync_locked(sess, ctx->out_db[i].fd,
-                                 XRING_NPU_DMA_BUF_SYNC_END | XRING_NPU_DMA_BUF_SYNC_READ);
+        }
     }
 
     sess->jobs_completed++;
@@ -6110,41 +8087,51 @@ XRING_NPU_API int xring_npu_session_exec_hw_nbg(
     rc = 0;
 
 cleanup_locked:
-    if (ctx->ntd_map.handle != 0u) {
-        struct npu_buf_slot *sl = find_buf_locked(sess, ctx->ntd_map.handle);
-        if (sl) (void)unmap_slot_locked(sess, sl);
+    if (ctx->ntd_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->ntd_db.fd, &ctx->ntd_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
     }
-    if (ctx->ntd_db.fd >= 0)
-        (void)dmabuf_free_locked(sess, &ctx->ntd_db);
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->ntd_map.handle, &ctx->ntd_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
 
-    if (ctx->patchio_map.handle != 0u) {
-        struct npu_buf_slot *sl = find_buf_locked(sess, ctx->patchio_map.handle);
-        if (sl) (void)unmap_slot_locked(sess, sl);
+    if (ctx->patchio_write_started) {
+        int erc = dmabuf_write_sync_end_locked(sess, ctx->patchio_db.fd, &ctx->patchio_write_started);
+        if (rc == 0 && erc != 0) rc = erc;
     }
-    if (ctx->patchio_db.fd >= 0)
-        (void)dmabuf_free_locked(sess, &ctx->patchio_db);
+    {
+        int urc = unmap_and_release_dmabuf_locked(sess, &ctx->patchio_map.handle, &ctx->patchio_db);
+        if (rc == 0 && urc != 0) rc = urc;
+    }
 
     for (r = 0u; r < XRING_NPU_VIP_ROLE_COUNT; r++) {
-        if (ctx->role_map[r].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->role_map[r].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        if (ctx->role_write_started[r]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->role_db[r].fd, &ctx->role_write_started[r]);
+            if (rc == 0 && erc != 0) rc = erc;
         }
-        if (ctx->role_db[r].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->role_db[r]);
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->role_map[r].handle, &ctx->role_db[r]);
+            if (rc == 0 && urc != 0) rc = urc;
+        }
     }
     for (i = 0u; i < XRING_NPU_NBG_MAX_TENSORS; i++) {
-        if (ctx->out_map[i].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->out_map[i].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        if (ctx->out_write_started[i]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->out_db[i].fd, &ctx->out_write_started[i]);
+            if (rc == 0 && erc != 0) rc = erc;
         }
-        if (ctx->out_db[i].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->out_db[i]);
-        if (ctx->in_map[i].handle != 0u) {
-            struct npu_buf_slot *sl = find_buf_locked(sess, ctx->in_map[i].handle);
-            if (sl) (void)unmap_slot_locked(sess, sl);
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->out_map[i].handle, &ctx->out_db[i]);
+            if (rc == 0 && urc != 0) rc = urc;
         }
-        if (ctx->in_db[i].fd >= 0)
-            (void)dmabuf_free_locked(sess, &ctx->in_db[i]);
+        if (ctx->in_write_started[i]) {
+            int erc = dmabuf_write_sync_end_locked(sess, ctx->in_db[i].fd, &ctx->in_write_started[i]);
+            if (rc == 0 && erc != 0) rc = erc;
+        }
+        {
+            int urc = unmap_and_release_dmabuf_locked(sess, &ctx->in_map[i].handle, &ctx->in_db[i]);
+            if (rc == 0 && urc != 0) rc = urc;
+        }
     }
 
     pthread_mutex_unlock(&sess->lock);

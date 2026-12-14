@@ -148,7 +148,7 @@ def run_l1_host_suite(repo_root: Path, work_dir: Path, tsan_runs: int) -> tuple[
     lib_srcs = [cdi_dir / "src" / n for n in LIB_SRC_NAMES]
     unit_srcs = [*lib_srcs, cdi_dir / "tests/test_cdi_unit.c"]
     rel_srcs = [*lib_srcs, cdi_dir / "tests/test_cdi_v4l2_relorder.c"]
-    s9_srcs = [*lib_srcs, cdi_dir / "tests/test_cdi_step9_raw10.c"]
+    s9_srcs = [*lib_srcs, cdi_dir / "src/xrisp_raw_ctl_main.c", cdi_dir / "tests/test_cdi_step9_raw10.c"]
     rel_wrap_flag = (
         "-Wl,--wrap=openat,--wrap=__openat_2,--wrap=fstat,--wrap=ioctl,"
         "--wrap=mmap,--wrap=munmap,--wrap=poll,--wrap=__poll_chk,--wrap=close"
@@ -215,7 +215,7 @@ def run_l1_host_suite(repo_root: Path, work_dir: Path, tsan_runs: int) -> tuple[
         lines.append(rel_out.splitlines()[-1])
 
         s9_bin = mdir / f"test_cdi_step9_raw10_{mname}"
-        run_cmd([compiler, *flags, f"-I{inc}", *s9_srcs, rel_wrap_flag, "-o", s9_bin], env=env)
+        run_cmd([compiler, *flags, "-DXRISP_RAW_CTL_EMBED_TEST", f"-I{inc}", *s9_srcs, rel_wrap_flag, "-o", s9_bin], env=env)
         s9_out = run_cmd([s9_bin, str(mdir / "ut_s9_tmp")], env=env).strip()
         if "CDI_STEP9_RAW10_PASS" not in s9_out:
             raise RuntimeError(f"L1 step9 mode {mname} failed:\n{s9_out}")

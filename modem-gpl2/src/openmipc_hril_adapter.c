@@ -2785,6 +2785,11 @@ static int mipc_raw_rpc(openmipc_hril_ctx_t *ctx, const uint8_t *tx_frame, size_
         return -EPERM;
     }
 
+    mipc_wire_hdr_t tx_hdr;
+    if (mipc_decode_header(tx_frame, tx_len, &tx_hdr) != 0) {
+        return -EINVAL;
+    }
+
     pthread_mutex_lock(&ctx->lock);
     ctx->stats.rpc_total++;
     if (!ctx->connected || ctx->mipc_fd < 0) {
@@ -2808,7 +2813,17 @@ static int mipc_raw_rpc(openmipc_hril_ctx_t *ctx, const uint8_t *tx_frame, size_
     rc = wait_ipc_reply_locked(ctx, OPENMIPC_IPC_RAW_TX, seq, rx_frame, rx_cap, out_rx_len,
                                &queued, &qcnt);
     if (rc == 0) {
-        ctx->stats.mipc_rx++;
+        mipc_wire_hdr_t rx_hdr;
+        if (mipc_decode_header(rx_frame, *out_rx_len, &rx_hdr) != 0 ||
+            rx_hdr.reserved0 != 0u || rx_hdr.hdr_flags != 0u ||
+            mipc_msg_is_unsolicited(rx_hdr.msg_id) ||
+            rx_hdr.msg_id != tx_hdr.msg_id ||
+            rx_hdr.sim_ps_id != tx_hdr.sim_ps_id) {
+            rc = -EBADMSG;
+            ctx->stats.rpc_errors++;
+        } else {
+            ctx->stats.mipc_rx++;
+        }
     } else {
         ctx->stats.rpc_errors++;
     }
@@ -3155,9 +3170,9 @@ int openmipc_hril_deactivate_data_call(openmipc_hril_ctx_t *ctx, uint8_t slot_id
     if (rc != 0 || dm.hdr.msg_id != MIPC_DATA_DEACT_CALL_REQ) {
         return -EBADMSG;
     }
-    bool has_res = (tlv_get_u32(&dm, HRIL_MIPC_T_RESULT, &res) == 0);
-    if (has_res && res != 0u) {
-        return -EIO;
+    int rchk = mipc_msg_result_ok(&dm, &res);
+    if (rchk != 0) {
+        return (rchk == -ENOENT) ? -EBADMSG : rchk;
     }
     memset(&pdp, 0, sizeof(pdp));
     if (mipc_find_tlv(&dm, HRIL_MIPC_T_PDP_CID) != NULL) {
@@ -3165,10 +3180,8 @@ int openmipc_hril_deactivate_data_call(openmipc_hril_ctx_t *ctx, uint8_t slot_id
         if (rc != 0 || pdp.cid != cid) {
             return (rc != 0) ? rc : -EBADMSG;
         }
-    } else if (has_res) {
-        pdp.cid = cid;
     } else {
-        return -EBADMSG;
+        pdp.cid = cid;
     }
     pdp.active = 0;
 
@@ -3262,7 +3275,10 @@ int openmipc_hril_send_sms_ack(openmipc_hril_ctx_t *ctx, uint8_t slot_id,
     if (rc != 0) return rc;
     rc = mipc_decode_frame(rx, rx_len, &msg);
     if (rc != 0 || msg.hdr.msg_id != MIPC_SMS_ACK_REQ) return -EBADMSG;
-    if (tlv_get_u32(&msg, HRIL_MIPC_T_RESULT, &res) == 0 && res != 0u) return -EIO;
+    {
+        int rchk = mipc_msg_result_ok(&msg, &res);
+        if (rchk != 0) return (rchk == -ENOENT) ? -EBADMSG : rchk;
+    }
     return 0;
 }
 
@@ -3343,9 +3359,9 @@ int openmipc_hril_hangup_call(openmipc_hril_ctx_t *ctx, uint8_t slot_id,
     if (rc != 0 || dm.hdr.msg_id != MIPC_CALL_HANGUP_REQ) {
         return -EBADMSG;
     }
-    bool has_res = (tlv_get_u32(&dm, HRIL_MIPC_T_RESULT, &res) == 0);
-    if (has_res && res != 0u) {
-        return -EIO;
+    int rchk = mipc_msg_result_ok(&dm, &res);
+    if (rchk != 0) {
+        return (rchk == -ENOENT) ? -EBADMSG : rchk;
     }
     memset(&call, 0, sizeof(call));
     if (mipc_find_tlv(&dm, HRIL_MIPC_T_CALL_INDEX) != NULL) {
@@ -3353,10 +3369,8 @@ int openmipc_hril_hangup_call(openmipc_hril_ctx_t *ctx, uint8_t slot_id,
         if (rc != 0 || call.index != call_index) {
             return (rc != 0) ? rc : -EBADMSG;
         }
-    } else if (has_res) {
-        call.index = call_index;
     } else {
-        return -EBADMSG;
+        call.index = call_index;
     }
     call.state = OPENMIPC_HRIL_CALL_DISCONNECTED;
 
@@ -3512,8 +3526,11 @@ int openmipc_hril_query_xcap_wfc_status(openmipc_hril_ctx_t *ctx, uint8_t slot_i
             return -EBADMSG;
         }
         uint32_t res = 0u;
-        if (tlv_get_u32(&msg, HRIL_MIPC_T_RESULT, &res) == 0 && res != 0u) {
-            return -EIO;
+        {
+            int rchk = mipc_msg_result_ok(&msg, &res);
+            if (rchk != 0) {
+                return (rchk == -ENOENT) ? -EBADMSG : rchk;
+            }
         }
         uint8_t reg_st = 0u, reg_tech = 0u;
         uint32_t srv_flags = 0u;
@@ -3746,13 +3763,77 @@ int openmipc_hril_dispatch_sc_frame(openmipc_hril_ctx_t *ctx,
             mipc_decoded_msg_t dm;
             uint32_t mres = 0u;
             rc = mipc_decode_frame(rx, rx_len, &dm);
-            if (rc == 0 && tlv_get_u32(&dm, HRIL_MIPC_T_RESULT, &mres) == 0 && mres != 0u) {
-                rc = -EIO;
+            if (rc == 0 &&
+                (dm.hdr.reserved0 != 0u || dm.hdr.hdr_flags != 0u ||
+                 mipc_msg_is_unsolicited(dm.hdr.msg_id) ||
+                 dm.hdr.msg_id != MIPC_SYS_AT_REQ ||
+                 dm.hdr.sim_ps_id != slot_id)) {
+                rc = -EBADMSG;
+            }
+            if (rc == 0) {
+                /*
+                 * B6 (P1-30): Require an explicit, valid, successful result TLV
+                 * (u32==0 or strict canonical AT "OK" terminator). Reject
+                 * missing result TLV (-ENOENT -> -EBADMSG), malformed result
+                 * TLV (-EBADMSG), or error/non-OK result (-EIO) immediately
+                 * before reading any baseband string.
+                 */
+                int rchk = mipc_msg_result_ok(&dm, &mres);
+                if (rchk == -ENOENT) {
+                    rc = -EBADMSG;
+                } else if (rchk != 0) {
+                    rc = rchk;
+                }
             }
             if (rc == 0) {
                 int sr = tlv_get_safe_str(&dm, HRIL_MIPC_T_BASEBAND, out.text, sizeof(out.text));
                 if (sr != 0) {
-                    sr = tlv_get_safe_str(&dm, MIPC_T_AT_STR, out.text, sizeof(out.text));
+                    const mipc_tlv_view_t *atv = mipc_find_tlv(&dm, MIPC_T_AT_STR);
+                    if (atv != NULL && !atv->is_array && atv->wire_len > 0u &&
+                        atv->body_len >= 2u && atv->val[atv->body_len - 1u] == 0u &&
+                        mipc_at_response_is_ok((const char *)atv->val,
+                                               (size_t)atv->body_len - 1u)) {
+                        const char *s = (const char *)atv->val;
+                        size_t slen = (size_t)atv->body_len - 1u;
+                        size_t pos = 0u;
+                        const char *pick = NULL;
+                        size_t pick_len = 0u;
+                        while (pos < slen) {
+                            while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) {
+                                pos++;
+                            }
+                            if (pos >= slen) {
+                                break;
+                            }
+                            size_t lstart = pos;
+                            while (pos < slen && s[pos] != '\r' && s[pos] != '\n') {
+                                pos++;
+                            }
+                            size_t llen = pos - lstart;
+                            if (pick == NULL || (pick_len == 2u && memcmp(pick, "OK", 2u) == 0)) {
+                                if (!(llen == 2u && memcmp(s + lstart, "OK", 2u) == 0) ||
+                                    pick == NULL) {
+                                    pick = s + lstart;
+                                    pick_len = llen;
+                                }
+                            }
+                        }
+                        if (pick != NULL && pick_len > 0u && pick_len < sizeof(out.text)) {
+                            bool ok_chars = true;
+                            for (size_t ci = 0u; ci < pick_len; ci++) {
+                                unsigned char ch = (unsigned char)pick[ci];
+                                if (ch < 0x20u || ch == 0x7Fu) {
+                                    ok_chars = false;
+                                    break;
+                                }
+                            }
+                            if (ok_chars) {
+                                memcpy(out.text, pick, pick_len);
+                                out.text[pick_len] = '\0';
+                                sr = 0;
+                            }
+                        }
+                    }
                 }
                 if (sr != 0) {
                     rc = -EBADMSG;

@@ -52,6 +52,14 @@ enum xring_npu_job_state {
     XRING_NPU_JOB_FAILED    = 5u
 };
 
+enum xring_npu_cancel_state {
+    XRING_NPU_CANCEL_NONE             = 0u,
+    XRING_NPU_CANCEL_REQUESTED        = 1u,
+    XRING_NPU_CANCEL_SENDING          = 2u,
+    XRING_NPU_CANCEL_CONFIRMED        = 3u,
+    XRING_NPU_CANCEL_FAILED_RETRYABLE = 4u
+};
+
 /* Injectable low-level OS backend (POSIX default or virtual mock backend). */
 struct xring_npu_dev_ops {
     void    *user_ctx;
@@ -64,6 +72,7 @@ struct xring_npu_dev_ops {
     void     (*sleep_us_fn)(void *ctx, uint32_t us);
     void    *(*mmap_fn)(void *ctx, int fd, size_t len);
     int      (*munmap_fn)(void *ctx, void *addr, size_t len);
+    int      (*backing_id_fn)(void *ctx, int fd, uint64_t *out_dev, uint64_t *out_ino);
 };
 
 #define XRING_NPU_MOCK_MAX_RPMSG_STREAMS 16u
@@ -99,6 +108,7 @@ struct xring_npu_mock_dmabuf {
     uint32_t sync_end_cnt;
     uint32_t sync_end_mapped_cnt;
     uint32_t last_sync_flags;
+    uint64_t backing_id;
     void    *backing;
 };
 
@@ -116,6 +126,7 @@ struct xring_npu_mock_dev {
     bool                           rpmsg_fd_closed_flag;
     bool                           inject_boot_fail;
     bool                           inject_map_fail;
+    bool                           inject_unmap_fail;
     bool                           inject_rpmsg_io_fail;
     bool                           inject_cancel_on_close;
     bool                           inject_heap_exhaust;
@@ -126,12 +137,17 @@ struct xring_npu_mock_dev {
     bool                           inject_zero_ids;
     bool                           inject_44b_err_reply;
     bool                           inject_nuttx_timespec;
+    uint32_t                       inject_sync_fail_flags;
+    int32_t                        inject_sync_fail_fd;
+    uint32_t                       inject_sync_fail_countdown;
+    uint64_t                       next_dmabuf_backing_id;
     uint32_t                       rpmsg_open_enodev_count;
     int32_t                        inject_fw_status;
     uint32_t                       inject_fw_status_cmd;
     uint32_t                       inject_rx_trunc_len;
     uint32_t                       inject_rx_fault_cmd;
     uint32_t                       inject_rpmsg_fail_cmd;
+    uint32_t                       inject_short_write_cmd;
     int32_t                        temp_mc;
     int32_t                        next_idr;
     int32_t                        next_ocm_fd;
@@ -141,6 +157,8 @@ struct xring_npu_mock_dev {
     uint32_t                       next_task_id;
     uint32_t                       active_stream_ids[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
     uint32_t                       active_task_ids[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
+    uint32_t                       active_task_ntd_va[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
+    uint32_t                       active_task_ntd_len[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
     bool                           active_stream_used[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
     bool                           active_task_used[XRING_NPU_MOCK_MAX_RPMSG_STREAMS];
     uint32_t                       voted_min_hz;
@@ -257,10 +275,14 @@ struct xring_npu_job_info {
     uint32_t                 stream_id;
     uint32_t                 task_id;
     int32_t                  fw_status;
-    uint64_t                 ts_recv;
-    uint64_t                 ts_fw;
-    uint64_t                 ts_hw;
-    uint64_t                 hw_time_us;
+    uint64_t                    ts_recv;
+    uint64_t                    ts_fw;
+    uint64_t                    ts_hw;
+    uint64_t                    hw_time_us;
+    enum xring_npu_cancel_state cancel_state;
+    int32_t                     cancel_err;
+    int32_t                     cleanup_err;
+    bool                        hw_submitted;
 };
 
 /* Allocated DMA-BUF handle + CPU mmap view (/dev/dma_heap/system). */
@@ -434,6 +456,8 @@ struct xring_npu_device_info {
     uint64_t jobs_completed;
     uint64_t jobs_cancelled;
     uint64_t jobs_rejected_overlap;
+    uint64_t sync_rollback_errors;
+    int32_t  last_sync_rollback_err;
 };
 
 /* Opaque thread-safe session handle. */
@@ -459,6 +483,9 @@ XRING_NPU_API void xring_npu_mock_dev_ops(struct xring_npu_mock_dev *mock,
                                           struct xring_npu_dev_ops *out_ops);
 XRING_NPU_API void xring_npu_mock_dev_advance_ms(struct xring_npu_mock_dev *mock,
                                                  uint64_t delta_ms);
+XRING_NPU_API int xring_npu_mock_dev_dup_dmabuf(struct xring_npu_mock_dev *mock,
+                                                int32_t src_fd,
+                                                int32_t *out_dup_fd);
 
 /* Session lifecycle & power management. */
 XRING_NPU_API int xring_npu_session_create(const struct xring_npu_session_cfg *cfg,
@@ -474,6 +501,16 @@ XRING_NPU_API int xring_npu_session_set_freq(struct xring_npu_session *sess,
                                              uint32_t *out_applied_hz);
 XRING_NPU_API int xring_npu_session_probe_info(struct xring_npu_session *sess,
                                                struct xring_npu_device_info *out_info);
+XRING_NPU_API int xring_npu_session_get_taint(struct xring_npu_session *sess,
+                                              bool *out_tainted,
+                                              int32_t *out_taint_err,
+                                              uint32_t *out_quarantined_buffers);
+XRING_NPU_API uint64_t xring_npu_session_id(const struct xring_npu_session *sess);
+XRING_NPU_API bool xring_npu_session_is_mock(const struct xring_npu_session *sess);
+XRING_NPU_API int xring_npu_session_set_read_timeout_ms(struct xring_npu_session *sess,
+                                                        uint32_t timeout_ms);
+XRING_NPU_API int64_t xring_npu_posix_read_timeout(int fd, void *buf, size_t len,
+                                                   uint32_t timeout_ms);
 
 /* Zero-copy DMA-BUF & OCM buffer slot management. */
 XRING_NPU_API int xring_npu_buf_map_dmabuf(struct xring_npu_session *sess,
@@ -483,15 +520,34 @@ XRING_NPU_API int xring_npu_buf_map_dmabuf(struct xring_npu_session *sess,
                                            uint32_t iommu_prot,
                                            bool guard_4k,
                                            struct xring_npu_buf_info *out_info);
+XRING_NPU_API int xring_npu_buf_map_dmabuf_or_adopt(
+    struct xring_npu_session *sess,
+    int32_t dmabuf_fd,
+    uint32_t size,
+    uint32_t map_flags,
+    uint32_t iommu_prot,
+    bool guard_4k,
+    struct xring_npu_dmabuf *opt_owned_dmabuf,
+    int32_t *opt_owned_dup_fd,
+    struct xring_npu_buf_info *out_info,
+    bool *opt_quarantined);
 XRING_NPU_API int xring_npu_buf_alloc_ocm(struct xring_npu_session *sess,
                                           uint32_t size,
                                           uint32_t iommu_prot,
                                           struct xring_npu_buf_info *out_info);
 XRING_NPU_API int xring_npu_buf_unmap(struct xring_npu_session *sess,
                                       uint32_t buf_handle);
+XRING_NPU_API int xring_npu_buf_unmap_or_quarantine(struct xring_npu_session *sess,
+                                                    uint32_t buf_handle,
+                                                    struct xring_npu_dmabuf *opt_owned_dmabuf,
+                                                    int32_t *opt_owned_dup_fd);
 XRING_NPU_API int xring_npu_buf_query(struct xring_npu_session *sess,
                                       uint32_t buf_handle,
                                       struct xring_npu_buf_info *out_info);
+XRING_NPU_API int xring_npu_buf_backing_id(struct xring_npu_session *sess,
+                                           uint32_t buf_handle,
+                                           uint64_t *out_dev,
+                                           uint64_t *out_ino);
 
 /* Standalone W/W and R/W overlap validator (fd+slice, VIP IOVA, MCU IOVA). */
 XRING_NPU_API bool xring_npu_ranges_overlap_u64(uint64_t a_start, uint64_t a_len,

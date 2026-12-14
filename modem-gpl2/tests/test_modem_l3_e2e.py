@@ -629,6 +629,53 @@ def _run_mipc_and_speech_e2e(bin_mipc: Path, bin_speech: Path, td: Path) -> dict
                 assert raw_rep[16:16 + ilen] == cnf_wire
                 seq += 1
 
+            # P1-30: Abnormal/mismatched MIPC responses MUST NOT consume valid pending transaction!
+            p130_req = build_mipc(0, 0x0003, 0, [(1, b"AT+CGMR\x00", False)])
+            c_mipc.sendall(struct.pack("<IHHII", OPENMIPC_IPC_MAGIC, 0x0010, 0, seq, len(p130_req)) + p130_req)
+            rx_p130 = md_mipc.recv(1024)
+            p130_txid = struct.unpack_from("<H", rx_p130, 12)[0]
+            # 1) Wrong msg_id, same txid/slot
+            md_mipc.sendall(build_mipc(0, 0x0407, p130_txid, [(1, struct.pack("<I", 0), False)]))
+            # 2) Wrong SIM slot (1 instead of 0), same txid/msg_id
+            md_mipc.sendall(build_mipc(1, 0x0003, p130_txid, [(1, b"OK\x00", False)]))
+            # 3) Non-zero hdr_flags, same txid/msg_id/slot
+            bad_fl = bytearray(build_mipc(0, 0x0003, p130_txid, [(1, b"OK\x00", False)]))
+            bad_fl[9] = 1
+            md_mipc.sendall(bytes(bad_fl))
+            # 4) Finally send the exact matching response -> client must receive THIS exact CNF!
+            p130_ok = build_mipc(0, 0x0003, p130_txid, [(1, b"OK\x00", False)])
+            md_mipc.sendall(p130_ok)
+            raw_p130_rep = c_mipc.recv(4096)
+            im, iop, ifl, iseq, ilen = struct.unpack_from("<IHHII", raw_p130_rep, 0)
+            assert im == OPENMIPC_IPC_MAGIC and iop == 0x0010 and ifl == IPC_FLAG_RESP and iseq == seq
+            assert raw_p130_rep[16:16 + ilen] == p130_ok
+            seq += 1
+
+            # B6 (P1-30): openmipcd MUST reject missing result TLV, non-zero RESULT, and non-canonical AT strings
+            b6_mipcd_negatives = [
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(0x0012, b"T800-LEAK\x00", False)], -74),       # missing result TLV -> -EBADMSG
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"NOT OK\x00", False)], -5),                # -EIO
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"BROKEN_OK\x00", False)], -5),             # -EIO
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"ERROR: OK\x00", False)], -5),             # -EIO
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"NOOK\x00", False)], -5),                  # -EIO
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"BROKEN\x00", False)], -5),                # -EIO
+                (0x0003, [(1, b"AT+CGMR\x00", False)], [(1, b"+CME ERROR: 3\r\nOK\r\n\x00", False)], -5),
+                (0x0407, [(1, struct.pack("<B", 1), False)], [(0x0031, struct.pack("<i", 20), False)], -74),  # missing RESULT -> -EBADMSG
+                (0x0407, [(1, struct.pack("<B", 1), False)], [(1, struct.pack("<I", 7), False)], -5),   # non-zero RESULT -> -EIO
+            ]
+            for neg_mid, req_tlvs, rsp_tlvs, exp_err in b6_mipcd_negatives:
+                nreq = build_mipc(0, neg_mid, 0, req_tlvs)
+                c_mipc.sendall(struct.pack("<IHHII", OPENMIPC_IPC_MAGIC, 0x0010, 0, seq, len(nreq)) + nreq)
+                nrx = md_mipc.recv(1024)
+                ntxid = struct.unpack_from("<H", nrx, 12)[0]
+                md_mipc.sendall(build_mipc(0, neg_mid, ntxid, rsp_tlvs))
+                nrep = c_mipc.recv(4096)
+                nim, niop, nifl, niseq, nilen = struct.unpack_from("<IHHII", nrep, 0)
+                assert nim == OPENMIPC_IPC_MAGIC and niop == 0x0010 and niseq == seq
+                assert (nifl & IPC_FLAG_ERROR) != 0 and nilen == 4
+                assert struct.unpack("<i", nrep[16:20])[0] == exp_err
+                seq += 1
+
             # Reject malformed truncated len==0 array TLV (OEM libmipc.so @ 0x127b4 OOB probe)
             oob_probe = struct.pack("<IIBBHHHHH", MIPC_MAGIC, 0, 0, 0, 0x0003, 1, 8, 0x8001, 0) + b"\x00\x00\x00\x00"
             _, fl, _, ebody = ipc_call(c_mipc, OPENMIPC_IPC_MAGIC, 0x0010, seq, oob_probe)
@@ -690,6 +737,48 @@ def _run_mipc_and_speech_e2e(bin_mipc: Path, bin_speech: Path, td: Path) -> dict
             _, fl, _, ebody = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 0x0013, 2, b"\x55" * 160)
             assert (fl & IPC_FLAG_ERROR) != 0 and struct.unpack("<i", ebody)[0] == -32
 
+            # 3b. P1-30: Spurious decodable MIPC6 frame before CALL_OPEN MUST NOT set mipc6_synced!
+            fifo_write_frame(m6_wr, build_mipc(0, 0x0003, 99, [(1, b"OK\x00", False)]))
+            time.sleep(0.03)
+            _, st_fl, _, st_body = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 2, 20, b"")
+            assert st_fl == IPC_FLAG_RESP and b"m6=0" in st_body
+
+            # 3c. B6 (P1-30): False-positive AT strings, missing result TLV, and bare numeric result MUST NOT set mipc6_synced!
+            b6_sph_negatives = [
+                [(1, b"NOT OK\x00", False)],
+                [(1, b"BROKEN_OK\x00", False)],
+                [(1, b"ERROR: OK\x00", False)],
+                [(1, b"NOOK\x00", False)],
+                [(1, b"BROKEN\x00", False)],
+                [(1, b"+CME ERROR: 3\r\nOK\r\n\x00", False)],
+                [],  # missing result TLV
+                [(1, struct.pack("<I", 0), False)],  # bare u32(0) without canonical AT OK line
+            ]
+            sph_seq = 30
+            for neg_tlvs in b6_sph_negatives:
+                _, fl, _, _ = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 0x0010, sph_seq, struct.pack("<H", 1))
+                sph_seq += 1
+                assert fl == IPC_FLAG_RESP
+                assert md_aud.recv(64) == build_sph_mailbox(0x2F20, p16=1, ch=SPH_CH_TX)
+                m6_nreq = fifo_read_frame(m6_rd)
+                m6_ntxid = struct.unpack_from("<H", m6_nreq, 12)[0]
+                fifo_write_frame(m6_wr, build_mipc(0, 0x0003, m6_ntxid, neg_tlvs))
+                time.sleep(0.02)
+                _, st_fl, _, st_body = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 2, sph_seq, b"")
+                sph_seq += 1
+                assert st_fl == IPC_FLAG_RESP and b"m6=0" in st_body
+                # A follow-up valid OK on the same txid must still not advance m6 (pending already cleared fail-closed)
+                fifo_write_frame(m6_wr, build_mipc(0, 0x0003, m6_ntxid, [(1, b"OK\x00", False)]))
+                time.sleep(0.02)
+                _, st_fl, _, st_body = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 2, sph_seq, b"")
+                sph_seq += 1
+                assert st_fl == IPC_FLAG_RESP and b"m6=0" in st_body
+                # Reset speech state machine back to IDLE via modem reset 0xAFA0
+                md_aud.sendall(build_sph_mailbox(0xAFA0))
+                assert md_aud.recv(64) == build_sph_mailbox(0x2FA0, ch=SPH_CH_TX)
+                eop_r, est_r = ipc_recv_event(c_sph, OPENSPEECH_IPC_MAGIC)
+                assert eop_r == 0x8012 and est_r[0] == 0
+
             # 4. CALL_OPEN -> expect 0x2F20 on AUD + AT+ESPEECH=1 MIPC 0x0003 on MIPC6 FIFO!
             _, fl, _, _ = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 0x0010, 3, struct.pack("<H", 1))
             assert fl == IPC_FLAG_RESP
@@ -701,7 +790,19 @@ def _run_mipc_and_speech_e2e(bin_mipc: Path, bin_speech: Path, td: Path) -> dict
             assert struct.unpack_from("<H", m6_req, 10)[0] == 0x0003
             assert b"AT+ESPEECH=1\x00" in m6_req
             m6_txid = struct.unpack_from("<H", m6_req, 12)[0]
+            # P1-30: Wrong msg_id, wrong SIM slot, wrong txid, or IND MUST NOT advance mipc6_synced!
+            fifo_write_frame(m6_wr, build_mipc(0, 0x0407, m6_txid, [(1, struct.pack("<I", 0), False)]))
+            fifo_write_frame(m6_wr, build_mipc(1, 0x0003, m6_txid, [(1, b"OK\x00", False)]))
+            fifo_write_frame(m6_wr, build_mipc(0, 0x0003, m6_txid + 1, [(1, b"OK\x00", False)]))
+            fifo_write_frame(m6_wr, build_mipc(0, 0x4901, MIPC_TXID_UNSOL, [(1, struct.pack("<I", 1), False)]))
+            time.sleep(0.03)
+            _, st_fl, _, st_body = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 2, 21, b"")
+            assert st_fl == IPC_FLAG_RESP and b"m6=0" in st_body
+            # Now send exact matching success frame -> mipc6_synced advances to 1!
             fifo_write_frame(m6_wr, build_mipc(0, 0x0003, m6_txid, [(1, b"OK\x00", False)]))
+            time.sleep(0.03)
+            _, st_fl, _, st_body = ipc_call(c_sph, OPENSPEECH_IPC_MAGIC, 2, 22, b"")
+            assert st_fl == IPC_FLAG_RESP and b"m6=1" in st_body
 
             # 5. Reply 0xAF20 -> daemon MUST auto-send UL unmute 0x2F08 param16=0!
             md_aud.sendall(build_sph_mailbox(0xAF20))

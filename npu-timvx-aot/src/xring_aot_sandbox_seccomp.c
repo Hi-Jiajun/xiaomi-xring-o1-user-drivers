@@ -135,7 +135,8 @@ static const char *const kAllowedEnvKeys[] = {
     "XRING_AOT_TARGET",
     "XRING_AOT_OPT_LEVEL",
     "XRING_AOT_CORES",
-    "XRING_AOT_CACHE_DIR"
+    "XRING_AOT_CACHE_DIR",
+    "XRING_AOT_OUTPUT_PATH"
 };
 
 /* P0-6 explicitly forbidden operation classes. */
@@ -183,6 +184,10 @@ static const char *const kAllowedOps[] = {
     "pwrite64",
     "openat",
     "close",
+    "fsync",
+    "unlinkat",
+    "renameat",
+    "renameat2",
     "fstat",
     "newfstatat",
     "fstatat",
@@ -366,7 +371,8 @@ XRING_AOT_API bool xring_aot_env_allowed(const char *kv)
 
     if ((klen == 6u && strncmp(kv, "TMPDIR", 6u) == 0) ||
         (klen == 12u && strncmp(kv, "VIV_GPU_FILE", 12u) == 0) ||
-        (klen == 19u && strncmp(kv, "XRING_AOT_CACHE_DIR", 19u) == 0)) {
+        (klen == 19u && strncmp(kv, "XRING_AOT_CACHE_DIR", 19u) == 0) ||
+        (klen == 21u && strncmp(kv, "XRING_AOT_OUTPUT_PATH", 21u) == 0)) {
         if (strcmp(eq + 1, "/") == 0)
             return false;
         if (xring_aot_check_path(eq + 1, true, false) != 0)
@@ -422,6 +428,8 @@ static void emit_stmt(struct bpf_buf *b, uint16_t code, uint32_t k)
 /* Unconditionally allowed syscalls on AArch64 (Linux asm-generic). */
 static const uint32_t kArm64AllowNrs[] = {
     25u,  /* fcntl */
+    35u,  /* unlinkat (same-dir temp cleanup under Landlock work_dir) */
+    38u,  /* renameat (same-dir atomic publish under Landlock work_dir) */
     44u,  /* fstatfs */
     48u,  /* faccessat */
     56u,  /* openat */
@@ -436,6 +444,7 @@ static const uint32_t kArm64AllowNrs[] = {
     78u,  /* readlinkat */
     79u,  /* fstatat (newfstatat) */
     80u,  /* fstat */
+    82u,  /* fsync (durable temp file publish) */
     93u,  /* exit */
     94u,  /* exit_group */
     96u,  /* set_tid_address */
@@ -463,6 +472,7 @@ static const uint32_t kArm64AllowNrs[] = {
     215u, /* munmap */
     216u, /* mremap */
     233u, /* madvise */
+    276u, /* renameat2 (atomic publish on Bionic/glibc) */
     278u, /* getrandom */
     291u, /* statx */
     293u  /* rseq */
@@ -509,6 +519,7 @@ static const uint32_t kX86AllowNrs[] = {
     39u,  /* getpid */
     60u,  /* exit */
     72u,  /* fcntl */
+    74u,  /* fsync */
     96u,  /* gettimeofday */
     102u, /* getuid */
     104u, /* getgid */
@@ -528,10 +539,13 @@ static const uint32_t kX86AllowNrs[] = {
     231u, /* exit_group */
     257u, /* openat */
     262u, /* newfstatat */
+    263u, /* unlinkat */
+    264u, /* renameat */
     267u, /* readlinkat */
     269u, /* faccessat */
     273u, /* set_robust_list */
     302u, /* prlimit64 (host x86_64 glibc ld.so stack query; not needed on AArch64 Bionic) */
+    316u, /* renameat2 */
     318u, /* getrandom */
     332u, /* statx */
     334u  /* rseq */
@@ -836,6 +850,10 @@ static int check_existing_kind(const char *path, bool expect_dir, bool must_exis
     return 0;
 }
 
+static int split_parent_and_base(const char *path,
+                                 char *dir_out, size_t dir_cap,
+                                 char *base_out, size_t base_cap);
+
 XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
                                          char *err_buf, size_t err_cap)
 {
@@ -887,10 +905,41 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
         set_err(err_buf, err_cap, "invalid extra_argv");
         return -EINVAL;
     }
-    for (i = 0u; i < cfg->extra_argc; i++) {
-        if (!cfg->extra_argv[i]) {
-            set_err(err_buf, err_cap, "NULL entry in extra_argv");
-            return -EINVAL;
+    {
+        uint32_t out_arg_seen = 0u;
+        for (i = 0u; i < cfg->extra_argc; i++) {
+            const char *arg = cfg->extra_argv[i];
+            if (!arg) {
+                set_err(err_buf, err_cap, "NULL entry in extra_argv");
+                return -EINVAL;
+            }
+            if (strcmp(arg, "--output") == 0 || strcmp(arg, "-o") == 0) {
+                const char *val;
+                if (i + 1u >= cfg->extra_argc || !cfg->extra_argv[i + 1u]) {
+                    set_err(err_buf, err_cap, "worker --output missing argument");
+                    return -EINVAL;
+                }
+                val = cfg->extra_argv[++i];
+                if (out_arg_seen > 0u) {
+                    set_err(err_buf, err_cap, "duplicate worker --output argument");
+                    return -EINVAL;
+                }
+                out_arg_seen++;
+                if (!cfg->output_nbg_path || strcmp(val, cfg->output_nbg_path) != 0) {
+                    set_err(err_buf, err_cap, "worker --output diverges from launcher output_nbg_path");
+                    return -EINVAL;
+                }
+            } else if (strncmp(arg, "--output=", 9u) == 0) {
+                if (out_arg_seen > 0u) {
+                    set_err(err_buf, err_cap, "duplicate worker --output argument");
+                    return -EINVAL;
+                }
+                out_arg_seen++;
+                if (!cfg->output_nbg_path || strcmp(arg + 9u, cfg->output_nbg_path) != 0) {
+                    set_err(err_buf, err_cap, "worker --output diverges from launcher output_nbg_path");
+                    return -EINVAL;
+                }
+            }
         }
     }
     if (cfg->env_count > XRING_AOT_MAX_ENV_ENTRIES ||
@@ -917,6 +966,17 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
     if (!xring_aot_path_within(cfg->output_nbg_path, cfg->work_dir)) {
         set_err(err_buf, err_cap, "output_nbg_path escapes work_dir");
         return -EPERM;
+    }
+    {
+        char out_dir_chk[SBX_MAX_PATH_LEN];
+        char out_base_chk[XRING_AOT_MAX_BASENAME_LEN + 2u];
+        rc = split_parent_and_base(cfg->output_nbg_path,
+                                   out_dir_chk, sizeof(out_dir_chk),
+                                   out_base_chk, sizeof(out_base_chk));
+        if (rc != 0) {
+            set_err(err_buf, err_cap, "output_nbg_path basename exceeds 180-byte limit");
+            return rc;
+        }
     }
     if (cfg->input_spec_path) {
         rc = xring_aot_check_path(cfg->input_spec_path, true, cfg->check_fs_symlinks);
@@ -948,6 +1008,8 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
         }
     }
     if (cfg->sidecar_sha256_path) {
+        char sc_dir_chk[SBX_MAX_PATH_LEN];
+        char sc_base_chk[XRING_AOT_MAX_BASENAME_LEN + 2u];
         rc = xring_aot_check_path(cfg->sidecar_sha256_path, true, cfg->check_fs_symlinks);
         if (rc != 0 || !xring_aot_path_within(cfg->sidecar_sha256_path, cfg->work_dir)) {
             set_err(err_buf, err_cap, "sidecar_sha256_path invalid or escapes work_dir");
@@ -957,8 +1019,17 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
             set_err(err_buf, err_cap, "sidecar_sha256_path must not overwrite output_nbg_path");
             return -EINVAL;
         }
+        rc = split_parent_and_base(cfg->sidecar_sha256_path,
+                                   sc_dir_chk, sizeof(sc_dir_chk),
+                                   sc_base_chk, sizeof(sc_base_chk));
+        if (rc != 0) {
+            set_err(err_buf, err_cap, "sidecar_sha256_path basename exceeds 180-byte limit");
+            return rc;
+        }
     } else if (cfg->validate_vpmn) {
         char def_sc[SBX_MAX_PATH_LEN];
+        char sc_dir_chk[SBX_MAX_PATH_LEN];
+        char sc_base_chk[XRING_AOT_MAX_BASENAME_LEN + 2u];
         int n = snprintf(def_sc, sizeof(def_sc), "%s.sha256", cfg->output_nbg_path);
         if (n <= 0 || (size_t)n >= sizeof(def_sc)) {
             set_err(err_buf, err_cap, "default sidecar path exceeds path limit");
@@ -967,6 +1038,13 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
         rc = xring_aot_check_path(def_sc, true, cfg->check_fs_symlinks);
         if (rc != 0) {
             set_err(err_buf, err_cap, "default sidecar path invalid or symlinked");
+            return rc;
+        }
+        rc = split_parent_and_base(def_sc,
+                                   sc_dir_chk, sizeof(sc_dir_chk),
+                                   sc_base_chk, sizeof(sc_base_chk));
+        if (rc != 0) {
+            set_err(err_buf, err_cap, "default sidecar basename exceeds 180-byte limit");
             return rc;
         }
         if (cfg->check_fs_symlinks) {
@@ -1050,11 +1128,18 @@ XRING_AOT_API int xring_aot_launch_audit(const struct xring_aot_launch_cfg *cfg,
         if (cfg->check_fs_symlinks &&
             ((klen == 6u && strncmp(kv, "TMPDIR", 6u) == 0) ||
              (klen == 12u && strncmp(kv, "VIV_GPU_FILE", 12u) == 0) ||
-             (klen == 19u && strncmp(kv, "XRING_AOT_CACHE_DIR", 19u) == 0))) {
+             (klen == 19u && strncmp(kv, "XRING_AOT_CACHE_DIR", 19u) == 0) ||
+             (klen == 21u && strncmp(kv, "XRING_AOT_OUTPUT_PATH", 21u) == 0))) {
             int prc = xring_aot_check_path(eq + 1, true, true);
             if (prc != 0) {
                 set_err(err_buf, err_cap, "path-valued env var contains symlink or invalid path");
                 return prc;
+            }
+        }
+        if (klen == 21u && strncmp(kv, "XRING_AOT_OUTPUT_PATH", 21u) == 0) {
+            if (!cfg->output_nbg_path || strcmp(eq + 1, cfg->output_nbg_path) != 0) {
+                set_err(err_buf, err_cap, "XRING_AOT_OUTPUT_PATH diverges from launcher output_nbg_path");
+                return -EINVAL;
             }
         }
         for (j = i + 1u; j < cfg->env_count; j++) {
@@ -1270,19 +1355,425 @@ static void reap_child_blocking(pid_t pid, int *status)
     }
 }
 
+static void drain_ack_pipe(int fd, uint8_t ack_buf[4], size_t *ack_got)
+{
+    while (fd >= 0 && *ack_got < 4u) {
+        ssize_t r = read(fd, ack_buf + *ack_got, 4u - *ack_got);
+        if (r > 0) {
+            *ack_got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static int split_parent_and_base(const char *path,
+                                 char *dir_out, size_t dir_cap,
+                                 char *base_out, size_t base_cap)
+{
+    const char *slash;
+    size_t dlen, blen;
+
+    if (!path || !dir_out || !base_out)
+        return -EINVAL;
+    slash = strrchr(path, '/');
+    if (!slash || slash[1] == '\0')
+        return -EINVAL;
+    blen = strlen(slash + 1);
+    if (blen == 0u || blen >= base_cap || blen > XRING_AOT_MAX_BASENAME_LEN)
+        return -ENAMETOOLONG;
+    memcpy(base_out, slash + 1, blen + 1u);
+    if (slash == path) {
+        if (dir_cap < 2u)
+            return -ENAMETOOLONG;
+        dir_out[0] = '/';
+        dir_out[1] = '\0';
+    } else {
+        dlen = (size_t)(slash - path);
+        if (dlen >= dir_cap)
+            return -ENAMETOOLONG;
+        memcpy(dir_out, path, dlen);
+        dir_out[dlen] = '\0';
+    }
+    return 0;
+}
+
+static uint64_t g_stage_seq = 0u;
+
+static uid_t ops_geteuid(const struct xring_aot_fs_ops *ops)
+{
+    return (ops && ops->geteuid_fn) ? ops->geteuid_fn(ops->user) : geteuid();
+}
+
+static int ops_fchown(const struct xring_aot_fs_ops *ops, int fd, uid_t uid, gid_t gid)
+{
+    return (ops && ops->fchown_fn) ? ops->fchown_fn(fd, uid, gid, ops->user)
+                                   : fchown(fd, uid, gid);
+}
+
+static int ops_fstat(const struct xring_aot_fs_ops *ops, int fd, struct stat *st)
+{
+    return (ops && ops->fstat_fn) ? ops->fstat_fn(fd, st, ops->user) : fstat(fd, st);
+}
+
+static int ops_close(const struct xring_aot_fs_ops *ops, int fd)
+{
+    return (ops && ops->close_fn) ? ops->close_fn(fd, ops->user) : close(fd);
+}
+
+static int ops_unlinkat(const struct xring_aot_fs_ops *ops, int dirfd, const char *path, int flags)
+{
+    return (ops && ops->unlinkat_fn) ? ops->unlinkat_fn(dirfd, path, flags, ops->user)
+                                     : unlinkat(dirfd, path, flags);
+}
+
+static int ops_linkat(const struct xring_aot_fs_ops *ops,
+                      int olddirfd, const char *oldpath,
+                      int newdirfd, const char *newpath, int flags)
+{
+    return (ops && ops->linkat_fn)
+               ? ops->linkat_fn(olddirfd, oldpath, newdirfd, newpath, flags, ops->user)
+               : linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
+static int ops_renameat(const struct xring_aot_fs_ops *ops,
+                        int olddirfd, const char *oldpath,
+                        int newdirfd, const char *newpath)
+{
+    return (ops && ops->renameat_fn)
+               ? ops->renameat_fn(olddirfd, oldpath, newdirfd, newpath, ops->user)
+               : renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+static uint64_t stage_nonce_u64(uint64_t seq)
+{
+    uint64_t r = 0u;
+#if defined(__linux__) && defined(SYS_getrandom)
+    if (syscall(SYS_getrandom, &r, sizeof(r), 0u) == (long)sizeof(r) && r != 0u)
+        return r;
+#endif
+    {
+        struct timespec ts;
+        uint64_t mix = ((uint64_t)(unsigned long)getpid() << 32) ^ (seq * UINT64_C(0x9E3779B97F4A7C15));
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            mix ^= ((uint64_t)ts.tv_sec << 20) ^ (uint64_t)ts.tv_nsec;
+        }
+        mix ^= mix >> 33;
+        mix *= UINT64_C(0xFF51AFD7ED558CCD);
+        mix ^= mix >> 33;
+        return mix;
+    }
+}
+
+static int cleanup_staged_output_ops(const struct xring_aot_fs_ops *ops,
+                                     int out_dir_fd, const char *stage_base)
+{
+    if (out_dir_fd < 0 || !stage_base || stage_base[0] == '\0')
+        return 0;
+    errno = 0;
+    if (ops_unlinkat(ops, out_dir_fd, stage_base, 0) != 0) {
+        if (errno == ENOENT)
+            return 0;
+        return -(errno ? errno : EIO);
+    }
+    return 0;
+}
+
+static void record_cleanup_rc(struct xring_aot_launch_result *res, int cln_rc)
+{
+    size_t cur_len;
+
+    if (!res || cln_rc == 0)
+        return;
+    if (res->cleanup_rc == 0)
+        res->cleanup_rc = cln_rc;
+    cur_len = strlen(res->error_detail);
+    if (cur_len + 24u < sizeof(res->error_detail)) {
+        (void)snprintf(res->error_detail + cur_len,
+                       sizeof(res->error_detail) - cur_len,
+                       " (cleanup_rc=%d)", cln_rc);
+    }
+}
+
+static void record_stage_cleanup_error_ops(const struct xring_aot_fs_ops *ops,
+                                           int out_dir_fd, bool stage_allocated,
+                                           const char *stage_base,
+                                           struct xring_aot_launch_result *res)
+{
+    int cln_rc;
+
+    if (!stage_allocated || !res)
+        return;
+    cln_rc = cleanup_staged_output_ops(ops, out_dir_fd, stage_base);
+    if (cln_rc != 0)
+        record_cleanup_rc(res, cln_rc);
+}
+
+static int build_stage_base_with_ext(const char *ext, char *base_out, size_t base_cap)
+{
+    uint64_t seq = __atomic_fetch_add(&g_stage_seq, 1u, __ATOMIC_RELAXED) + 1u;
+    uint64_t nonce = stage_nonce_u64(seq);
+    int bn;
+
+    if (!ext || !base_out || base_cap == 0u)
+        return -EINVAL;
+    bn = snprintf(base_out, base_cap, ".xring_aot_stage.%lu.%llu.%016llx.%s",
+                  (unsigned long)getpid(),
+                  (unsigned long long)seq,
+                  (unsigned long long)nonce,
+                  ext);
+    if (bn <= 0 || (size_t)bn >= base_cap || (size_t)bn > XRING_AOT_MAX_BASENAME_LEN)
+        return -ENAMETOOLONG;
+    return 0;
+}
+
+static int build_stage_names(const char *out_dir,
+                             char *stage_base, size_t base_cap,
+                             char *stage_path, size_t path_cap)
+{
+    int rc;
+    int pn;
+
+    rc = build_stage_base_with_ext("nb", stage_base, base_cap);
+    if (rc != 0)
+        return rc;
+    if (strcmp(out_dir, "/") == 0)
+        pn = snprintf(stage_path, path_cap, "/%s", stage_base);
+    else
+        pn = snprintf(stage_path, path_cap, "%s/%s", out_dir, stage_base);
+    if (pn <= 0 || (size_t)pn >= path_cap)
+        return -ENAMETOOLONG;
+    return 0;
+}
+
+static int allocate_stage_output_ops(const struct xring_aot_fs_ops *ops,
+                                     int out_dir_fd, const char *out_dir,
+                                     uid_t target_uid, gid_t target_gid,
+                                     char *stage_base, size_t base_cap,
+                                     char *stage_path, size_t path_cap,
+                                     dev_t *out_dev, ino_t *out_ino,
+                                     int *out_cleanup_rc)
+{
+    unsigned int attempt;
+
+    if (out_cleanup_rc)
+        *out_cleanup_rc = 0;
+    for (attempt = 0u; attempt < 64u; attempt++) {
+        struct stat sst;
+        int fd;
+        int rc = build_stage_names(out_dir, stage_base, base_cap, stage_path, path_cap);
+        if (rc != 0)
+            return rc;
+        /* Mode 0644 passed directly at openat: strictly ZERO fchmod/chmod. */
+        fd = openat(out_dir_fd, stage_base,
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd < 0) {
+            if (errno == EEXIST)
+                continue;
+            return -errno;
+        }
+        if (ops_geteuid(ops) == 0 && (target_uid != 0 || target_gid != 0)) {
+            errno = 0;
+            if (ops_fchown(ops, fd, target_uid, target_gid) != 0) {
+                int e = errno ? errno : EIO;
+                int cln_rc;
+                close(fd);
+                cln_rc = cleanup_staged_output_ops(ops, out_dir_fd, stage_base);
+                if (out_cleanup_rc && cln_rc != 0)
+                    *out_cleanup_rc = cln_rc;
+                return -e;
+            }
+        }
+        errno = 0;
+        if (ops_fstat(ops, fd, &sst) != 0) {
+            int e = errno ? errno : EIO;
+            int cln_rc;
+            close(fd);
+            cln_rc = cleanup_staged_output_ops(ops, out_dir_fd, stage_base);
+            if (out_cleanup_rc && cln_rc != 0)
+                *out_cleanup_rc = cln_rc;
+            return -e;
+        }
+        errno = 0;
+        if (ops_close(ops, fd) != 0) {
+            int e = errno ? errno : EIO;
+            int cln_rc = cleanup_staged_output_ops(ops, out_dir_fd, stage_base);
+            if (out_cleanup_rc && cln_rc != 0)
+                *out_cleanup_rc = cln_rc;
+            return -e;
+        }
+        *out_dev = sst.st_dev;
+        *out_ino = sst.st_ino;
+        return 0;
+    }
+    return -EEXIST;
+}
+
+static int verify_staged_fd_contents(int fd, const uint8_t *data, size_t len)
+{
+    struct stat st;
+    uint8_t chunk[512];
+    size_t off = 0u;
+
+    if (fstat(fd, &st) != 0)
+        return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)len)
+        return -EIO;
+    while (off < len) {
+        size_t want = (len - off > sizeof(chunk)) ? sizeof(chunk) : (len - off);
+        ssize_t r = pread(fd, chunk, want, (off_t)off);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -errno;
+        }
+        if (r == 0)
+            return -EIO;
+        if (memcmp(chunk, data + off, (size_t)r) != 0)
+            return -EIO;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+static int stage_sidecar_output_ops(const struct xring_aot_fs_ops *ops,
+                                    int sc_dir_fd,
+                                    const uint8_t *data, size_t len,
+                                    char *stage_sc_base, size_t base_cap,
+                                    int *out_cleanup_rc)
+{
+    unsigned int attempt;
+    int fd = -1;
+    int rc;
+
+    if (out_cleanup_rc)
+        *out_cleanup_rc = 0;
+    if (sc_dir_fd < 0 || !data || len == 0u || !stage_sc_base || base_cap == 0u)
+        return -EINVAL;
+    stage_sc_base[0] = '\0';
+
+    for (attempt = 0u; attempt < 64u; attempt++) {
+        rc = build_stage_base_with_ext("sha256", stage_sc_base, base_cap);
+        if (rc != 0)
+            return rc;
+        /* Mode 0644 passed directly at openat: strictly ZERO fchmod/chmod. */
+        fd = openat(sc_dir_fd, stage_sc_base,
+                    O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd >= 0)
+            break;
+        if (errno == EEXIST)
+            continue;
+        stage_sc_base[0] = '\0';
+        return -errno;
+    }
+    if (fd < 0) {
+        stage_sc_base[0] = '\0';
+        return -EEXIST;
+    }
+
+    rc = xring_aot_write_all_with_fn(fd, data, len, write);
+    if (rc != 0) {
+        int cln_rc;
+        close(fd);
+        cln_rc = cleanup_staged_output_ops(ops, sc_dir_fd, stage_sc_base);
+        if (out_cleanup_rc && cln_rc != 0)
+            *out_cleanup_rc = cln_rc;
+        stage_sc_base[0] = '\0';
+        return rc;
+    }
+
+    if (fsync(fd) != 0) {
+        int e = errno ? errno : EIO;
+        int cln_rc;
+        close(fd);
+        cln_rc = cleanup_staged_output_ops(ops, sc_dir_fd, stage_sc_base);
+        if (out_cleanup_rc && cln_rc != 0)
+            *out_cleanup_rc = cln_rc;
+        stage_sc_base[0] = '\0';
+        return -e;
+    }
+
+    rc = verify_staged_fd_contents(fd, data, len);
+    if (rc != 0) {
+        int cln_rc;
+        close(fd);
+        cln_rc = cleanup_staged_output_ops(ops, sc_dir_fd, stage_sc_base);
+        if (out_cleanup_rc && cln_rc != 0)
+            *out_cleanup_rc = cln_rc;
+        stage_sc_base[0] = '\0';
+        return rc;
+    }
+
+    errno = 0;
+    if (ops_close(ops, fd) != 0) {
+        int e = errno ? errno : EIO;
+        int cln_rc = cleanup_staged_output_ops(ops, sc_dir_fd, stage_sc_base);
+        if (out_cleanup_rc && cln_rc != 0)
+            *out_cleanup_rc = cln_rc;
+        stage_sc_base[0] = '\0';
+        return -e;
+    }
+
+    return 0;
+}
+
+static int resolve_launcher_sidecar_path(const char *nb_path, const char *sidecar_path,
+                                         char *out, size_t cap)
+{
+    int n;
+
+    if (sidecar_path) {
+        size_t l = strlen(sidecar_path);
+        if (l == 0u || l >= cap)
+            return -ENAMETOOLONG;
+        memcpy(out, sidecar_path, l + 1u);
+        return 0;
+    }
+    n = snprintf(out, cap, "%s.sha256", nb_path);
+    if (n <= 0 || (size_t)n >= cap)
+        return -ENAMETOOLONG;
+    return 0;
+}
+
 XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
                                          struct xring_aot_launch_result *out_res)
 {
+    return xring_aot_launcher_run_with_ops(cfg, NULL, out_res);
+}
+
+XRING_AOT_API int xring_aot_launcher_run_with_ops(const struct xring_aot_launch_cfg *cfg,
+                                                  const struct xring_aot_fs_ops *ops,
+                                                  struct xring_aot_launch_result *out_res)
+{
+    static const uint8_t kLandlockAckTok[4] = { 'L', 'L', 'O', 'K' };
     struct xring_aot_launch_result res;
     char *child_argv[XRING_AOT_MAX_EXTRA_ARGS + 10u];
-    char *child_envp[XRING_AOT_MAX_ENV_ENTRIES + 6u];
+    char *child_envp[XRING_AOT_MAX_ENV_ENTRIES + 8u];
     char tmpdir_env[1040];
     char gpu_env[1048];
+    char out_env[SBX_MAX_PATH_LEN + 32u];
+    char out_eq_arg[SBX_MAX_PATH_LEN + 16u];
+    char out_dir[SBX_MAX_PATH_LEN];
+    char out_base[200];
+    char stage_base[200];
+    char stage_path[SBX_MAX_PATH_LEN];
     size_t argc_n = 0u;
     size_t envc_n = 0u;
     bool has_tmpdir = false;
     bool has_gpu_file = false;
     bool has_omp = false;
+    bool has_pre_out = false;
+    bool stage_allocated = false;
+    dev_t pre_dev = 0;
+    ino_t pre_ino = 0;
+    dev_t stage_init_dev = 0;
+    ino_t stage_init_ino = 0;
+    int out_dir_fd = -1;
+    int ack_pipe[2] = { -1, -1 };
+    uint8_t ack_buf[4] = { 0u, 0u, 0u, 0u };
+    size_t ack_got = 0u;
     uint32_t i;
     int rc;
     pid_t pid;
@@ -1293,6 +1784,9 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
         return -EINVAL;
     memset(&res, 0, sizeof(res));
     res.exit_code = -1;
+    stage_base[0] = '\0';
+    stage_path[0] = '\0';
+    out_eq_arg[0] = '\0';
 
     rc = xring_aot_launch_audit(cfg, res.error_detail, sizeof(res.error_detail));
     if (rc != 0) {
@@ -1302,21 +1796,125 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
     {
         long ll_abi = query_landlock_abi();
         if (ll_abi >= 1) {
-            res.landlock_enforced = true;
-        } else if (cfg->require_landlock) {
-            set_err(res.error_detail, sizeof(res.error_detail),
-                    "kernel Landlock LSM required but unavailable");
-            *out_res = res;
-            return (ll_abi < 0) ? (int)ll_abi : -ENOSYS;
+            res.landlock_abi_available = true;
+            res.landlock_abi_version = (int)ll_abi;
+        } else {
+            res.landlock_abi_available = false;
+            res.landlock_abi_version = 0;
+            if (cfg->require_landlock) {
+                set_err(res.error_detail, sizeof(res.error_detail),
+                        "kernel Landlock LSM required but unavailable");
+                *out_res = res;
+                return (ll_abi < 0) ? (int)ll_abi : -ENOSYS;
+            }
         }
+        /* P1-26: landlock_enforced remains false until child ack confirms policy applied. */
+        res.landlock_enforced = false;
+    }
+
+    rc = split_parent_and_base(cfg->output_nbg_path, out_dir, sizeof(out_dir),
+                               out_base, sizeof(out_base));
+    if (rc != 0) {
+        set_err(res.error_detail, sizeof(res.error_detail), "invalid output_nbg_path basename");
+        *out_res = res;
+        return rc;
+    }
+
+    /*
+     * B4 (P1-24 + P1-25): NEVER move or remove an existing official output_nbg_path
+     * before fork()! Keep any pre-existing artifact continuously intact and allocate
+     * an exclusive per-invocation staged path in the same parent directory via
+     * O_CREAT | O_EXCL (PID + atomic seq + random nonce) passed to the worker.
+     */
+    out_dir_fd = openat(AT_FDCWD, out_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (out_dir_fd >= 0) {
+        struct stat pre_st;
+        if (fstatat(out_dir_fd, out_base, &pre_st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(pre_st.st_mode)) {
+                close(out_dir_fd);
+                set_err(res.error_detail, sizeof(res.error_detail), "existing output_nbg_path is symlink");
+                *out_res = res;
+                return -ELOOP;
+            }
+            if (!S_ISREG(pre_st.st_mode)) {
+                close(out_dir_fd);
+                set_err(res.error_detail, sizeof(res.error_detail), "existing output_nbg_path is not regular");
+                *out_res = res;
+                return -EINVAL;
+            }
+            has_pre_out = true;
+            pre_dev = pre_st.st_dev;
+            pre_ino = pre_st.st_ino;
+        } else if (errno != ENOENT) {
+            rc = -errno;
+            close(out_dir_fd);
+            set_err(res.error_detail, sizeof(res.error_detail), "failed to stat output_nbg_path");
+            *out_res = res;
+            return rc;
+        }
+
+        {
+            int alloc_cln_rc = 0;
+            rc = allocate_stage_output_ops(ops, out_dir_fd, out_dir,
+                                           (uid_t)cfg->uid, (gid_t)cfg->gid,
+                                           stage_base, sizeof(stage_base),
+                                           stage_path, sizeof(stage_path),
+                                           &stage_init_dev, &stage_init_ino,
+                                           &alloc_cln_rc);
+            if (rc != 0) {
+                close(out_dir_fd);
+                set_err(res.error_detail, sizeof(res.error_detail),
+                        "failed to allocate exclusive staged output path");
+                if (alloc_cln_rc != 0)
+                    record_cleanup_rc(&res, alloc_cln_rc);
+                *out_res = res;
+                return rc;
+            }
+        }
+        stage_allocated = true;
+    } else if (errno == ENOENT) {
+        /* Allow non-symlink-checked missing work_dir tests to proceed to child chdir failure. */
+        rc = build_stage_names(out_dir, stage_base, sizeof(stage_base),
+                               stage_path, sizeof(stage_path));
+        if (rc != 0) {
+            set_err(res.error_detail, sizeof(res.error_detail), "staged output path exceeds limit");
+            *out_res = res;
+            return rc;
+        }
+    } else {
+        rc = -errno;
+        set_err(res.error_detail, sizeof(res.error_detail), "failed to open output parent dir");
+        *out_res = res;
+        return rc;
     }
 
     child_argv[argc_n++] = (char *)cfg->worker_bin_path;
-    for (i = 0u; i < cfg->extra_argc; i++)
-        child_argv[argc_n++] = (char *)cfg->extra_argv[i];
+    for (i = 0u; i < cfg->extra_argc; i++) {
+        const char *arg = cfg->extra_argv[i];
+        if (strcmp(arg, cfg->output_nbg_path) == 0) {
+            child_argv[argc_n++] = stage_path;
+        } else if (strncmp(arg, "--output=", 9u) == 0 &&
+                   strcmp(arg + 9u, cfg->output_nbg_path) == 0) {
+            int n = snprintf(out_eq_arg, sizeof(out_eq_arg), "--output=%s", stage_path);
+            if (n <= 0 || (size_t)n >= sizeof(out_eq_arg)) {
+                set_err(res.error_detail, sizeof(res.error_detail), "staged --output= exceeds limit");
+                record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+                if (out_dir_fd >= 0) close(out_dir_fd);
+                *out_res = res;
+                return -ENAMETOOLONG;
+            }
+            child_argv[argc_n++] = out_eq_arg;
+        } else {
+            child_argv[argc_n++] = (char *)arg;
+        }
+    }
     child_argv[argc_n] = NULL;
 
     for (i = 0u; i < cfg->env_count; i++) {
+        if (strncmp(cfg->envp[i], "XRING_AOT_OUTPUT_PATH=", 22u) == 0) {
+            /* Always bind worker XRING_AOT_OUTPUT_PATH to this instance's exclusive stage_path. */
+            continue;
+        }
         child_envp[envc_n++] = (char *)cfg->envp[i];
         if (strncmp(cfg->envp[i], "TMPDIR=", 7u) == 0)
             has_tmpdir = true;
@@ -1333,14 +1931,45 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
         (void)snprintf(gpu_env, sizeof(gpu_env), "VIV_GPU_FILE=%s", cfg->gpu_config_path);
         child_envp[envc_n++] = gpu_env;
     }
+    {
+        int on = snprintf(out_env, sizeof(out_env), "XRING_AOT_OUTPUT_PATH=%s", stage_path);
+        if (on <= 0 || (size_t)on >= sizeof(out_env)) {
+            set_err(res.error_detail, sizeof(res.error_detail), "staged XRING_AOT_OUTPUT_PATH exceeds limit");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+            if (out_dir_fd >= 0) close(out_dir_fd);
+            *out_res = res;
+            return -ENAMETOOLONG;
+        }
+        child_envp[envc_n++] = out_env;
+    }
     if (!has_omp)
         child_envp[envc_n++] = (char *)"OMP_NUM_THREADS=1";
     child_envp[envc_n] = NULL;
 
+    if (pipe(ack_pipe) != 0) {
+        rc = -errno;
+        set_err(res.error_detail, sizeof(res.error_detail), "pipe() failed for Landlock ack");
+        record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+        if (out_dir_fd >= 0) close(out_dir_fd);
+        *out_res = res;
+        return rc;
+    }
+    (void)fcntl(ack_pipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(ack_pipe[1], F_SETFD, FD_CLOEXEC);
+    {
+        int fl = fcntl(ack_pipe[0], F_GETFL, 0);
+        if (fl >= 0)
+            (void)fcntl(ack_pipe[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
     pid = fork();
     if (pid < 0) {
         rc = -errno;
+        close(ack_pipe[0]);
+        close(ack_pipe[1]);
         set_err(res.error_detail, sizeof(res.error_detail), "fork() failed");
+        record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+        if (out_dir_fd >= 0) close(out_dir_fd);
         *out_res = res;
         return rc;
     }
@@ -1351,20 +1980,32 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
         rlim_t fsize_bytes = (rlim_t)fsize_mib * (rlim_t)(1024u * 1024u);
         rlim_t nofile = cfg->rlimit_nofile ? cfg->rlimit_nofile : XRING_AOT_DEFAULT_NOFILE;
         rlim_t nproc  = cfg->rlimit_nproc  ? cfg->rlimit_nproc  : XRING_AOT_DEFAULT_NPROC;
+        int ack_fd = 3;
+        int ll_rc;
         int fd_close;
 
         /* Isolate child into its own process group so timeout SIGKILL cleans all descendants. */
         (void)setpgid(0, 0);
 
-        /* Close ALL inherited fds >= 3 via close_range(3, ~0u, 0), fallback to loop if ENOSYS. */
-        if (syscall(X_SYS_close_range, 3u, ~0u, 0u) != 0) {
+        /* Preserve ack write-end strictly on fd 3 (CLOEXEC), then close all fds >= 4. */
+        if (ack_pipe[0] >= 0 && ack_pipe[0] != ack_pipe[1])
+            (void)close(ack_pipe[0]);
+        if (ack_pipe[1] != ack_fd) {
+            if (dup2(ack_pipe[1], ack_fd) < 0)
+                _exit(126);
+            (void)close(ack_pipe[1]);
+        }
+        (void)fcntl(ack_fd, F_SETFD, FD_CLOEXEC);
+
+        /* Close ALL inherited fds >= 4 via close_range(4, ~0u, 0), fallback to loop if ENOSYS. */
+        if (syscall(X_SYS_close_range, 4u, ~0u, 0u) != 0) {
             struct rlimit rl_fd;
             int max_fd = 1024;
             if (getrlimit(RLIMIT_NOFILE, &rl_fd) == 0 &&
-                rl_fd.rlim_cur != RLIM_INFINITY && rl_fd.rlim_cur > 3u) {
+                rl_fd.rlim_cur != RLIM_INFINITY && rl_fd.rlim_cur > 4u) {
                 max_fd = (rl_fd.rlim_cur > 4096u) ? 4096 : (int)rl_fd.rlim_cur;
             }
-            for (fd_close = 3; fd_close < max_fd; fd_close++)
+            for (fd_close = 4; fd_close < max_fd; fd_close++)
                 (void)close(fd_close);
         }
 
@@ -1408,8 +2049,24 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
             _exit(125);
 
         /* Enforce kernel Landlock LSM filesystem/device isolation BEFORE seccomp. */
-        if (apply_landlock_sandbox(cfg) < 0)
+        ll_rc = apply_landlock_sandbox(cfg);
+        if (ll_rc < 0)
             _exit(123);
+        if (ll_rc == 1) {
+            size_t sent = 0u;
+            while (sent < sizeof(kLandlockAckTok)) {
+                ssize_t w = write(ack_fd, kLandlockAckTok + sent, sizeof(kLandlockAckTok) - sent);
+                if (w < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    _exit(123);
+                }
+                if (w == 0)
+                    _exit(123);
+                sent += (size_t)w;
+            }
+        }
+        (void)close(ack_fd);
 
         if (cfg->enforce_seccomp) {
             if (xring_aot_seccomp_install(XRING_AOT_STAGE_PRE_EXEC) != 0)
@@ -1420,12 +2077,16 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
         _exit(127);
     }
 
-    /* Parent: wait with bounded wall-clock timeout. */
+    /* Parent: close write end, drain ack pipe, and wait with bounded wall-clock timeout. */
+    close(ack_pipe[1]);
+    ack_pipe[1] = -1;
     (void)setpgid(pid, pid);
     deadline_ms = monotonic_ms() + (uint64_t)cfg->timeout_sec * 1000u;
 
     for (;;) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
+        pid_t w;
+        drain_ack_pipe(ack_pipe[0], ack_buf, &ack_got);
+        w = waitpid(pid, &status, WNOHANG);
         if (w == pid)
             break;
         if (w < 0) {
@@ -1434,7 +2095,12 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
             rc = -errno;
             (void)kill(-pid, SIGKILL);
             reap_child_blocking(pid, &status);
+            drain_ack_pipe(ack_pipe[0], ack_buf, &ack_got);
+            close(ack_pipe[0]);
+            res.landlock_enforced = (ack_got == 4u && memcmp(ack_buf, kLandlockAckTok, 4u) == 0);
             set_err(res.error_detail, sizeof(res.error_detail), "waitpid() failed");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+            if (out_dir_fd >= 0) close(out_dir_fd);
             *out_res = res;
             return rc;
         }
@@ -1443,7 +2109,12 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
             (void)kill(-pid, SIGKILL);
             (void)kill(pid, SIGKILL);
             reap_child_blocking(pid, &status);
+            drain_ack_pipe(ack_pipe[0], ack_buf, &ack_got);
+            close(ack_pipe[0]);
+            res.landlock_enforced = (ack_got == 4u && memcmp(ack_buf, kLandlockAckTok, 4u) == 0);
             set_err(res.error_detail, sizeof(res.error_detail), "worker exceeded wall timeout");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+            if (out_dir_fd >= 0) close(out_dir_fd);
             *out_res = res;
             return -ETIMEDOUT;
         }
@@ -1455,6 +2126,10 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
         }
     }
 
+    drain_ack_pipe(ack_pipe[0], ack_buf, &ack_got);
+    close(ack_pipe[0]);
+    res.landlock_enforced = (ack_got == 4u && memcmp(ack_buf, kLandlockAckTok, 4u) == 0);
+
     if (WIFEXITED(status)) {
         res.exit_code = WEXITSTATUS(status);
         res.term_signal = 0;
@@ -1464,32 +2139,429 @@ XRING_AOT_API int xring_aot_launcher_run(const struct xring_aot_launch_cfg *cfg,
     }
 
     if (res.exit_code != 0) {
-        /* Pre-Landlock or Landlock-setup child exits (123/125/126) did not enforce Landlock. */
-        if (res.exit_code == 123 || res.exit_code == 125 || res.exit_code == 126)
-            res.landlock_enforced = false;
         (void)snprintf(res.error_detail, sizeof(res.error_detail),
                        "worker failed (exit=%d sig=%d)", res.exit_code, res.term_signal);
+        record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+        if (out_dir_fd >= 0) close(out_dir_fd);
         *out_res = res;
         return -ECHILD;
     }
 
-    if (cfg->validate_vpmn) {
+    if (cfg->require_landlock && !res.landlock_enforced) {
+        set_err(res.error_detail, sizeof(res.error_detail),
+                "Landlock enforcement confirmation missing from child");
+        record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+        if (out_dir_fd >= 0) close(out_dir_fd);
+        *out_res = res;
+        return -EPERM;
+    }
+
+    /*
+     * B4 (P1-24 + P1-25): Validate the exclusive per-invocation staged artifact BEFORE
+     * touching output_nbg_path, then atomically publish via same-directory renameat().
+     * Official output_nbg_path stays continuously intact on failure and under concurrency.
+     */
+    if (out_dir_fd < 0)
+        out_dir_fd = openat(AT_FDCWD, out_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (out_dir_fd < 0) {
+        rc = -errno;
+        set_err(res.error_detail, sizeof(res.error_detail), "output parent directory missing after run");
+        *out_res = res;
+        return rc;
+    }
+    {
+        struct stat post_st;
+        struct stat dst_st;
         struct xring_aot_nbg_summary sum;
-        uint32_t vflags = cfg->allow_any_hw_target ? XRING_AOT_NBG_F_ALLOW_ANY_TARGET : 0u;
-        rc = xring_aot_nbg_seal_sidecar(cfg->output_nbg_path,
-                                        cfg->sidecar_sha256_path,
-                                        vflags,
-                                        &sum);
-        if (rc != 0) {
-            (void)snprintf(res.error_detail, sizeof(res.error_detail),
-                           "output .nb VPMN/sidecar validation failed (rc=%d)", rc);
+        char sc_path[SBX_MAX_PATH_LEN];
+        char sc_dir[SBX_MAX_PATH_LEN];
+        char sc_base[200];
+        char sc_line[384];
+        size_t sc_line_len = 0u;
+        char stage_sc_base[200];
+        char backup_base[200];
+        bool have_sum = false;
+        bool dst_exists = false;
+        bool stage_sc_allocated = false;
+        bool backup_created = false;
+        int sc_dir_fd = -1;
+        bool sc_dir_fd_owned = false;
+        int sfd;
+
+        memset(&sum, 0, sizeof(sum));
+        sc_path[0] = '\0';
+        sc_dir[0] = '\0';
+        sc_base[0] = '\0';
+        sc_line[0] = '\0';
+        stage_sc_base[0] = '\0';
+        backup_base[0] = '\0';
+
+        if (fstatat(out_dir_fd, stage_base, &post_st, AT_SYMLINK_NOFOLLOW) != 0) {
+            rc = (errno == ENOENT) ? -ENOENT : -errno;
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "worker exited 0 without creating fresh output artifact");
+            if (rc != -ENOENT)
+                record_stage_cleanup_error_ops(ops, out_dir_fd, stage_allocated, stage_base, &res);
+            close(out_dir_fd);
             *out_res = res;
             return rc;
         }
-        res.vpmn_valid = true;
-        res.sidecar_written = true;
-        res.output_bytes = sum.file_size;
-        memcpy(res.output_sha256, sum.sha256_hex, sizeof(res.output_sha256));
+        if (S_ISLNK(post_st.st_mode)) {
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "staged output artifact is a symlink");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return -ELOOP;
+        }
+        if (!S_ISREG(post_st.st_mode) || post_st.st_nlink != 1u) {
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "staged output artifact is non-regular or hardlinked");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return -EBADMSG;
+        }
+        if (post_st.st_size <= 0) {
+            bool untouched_placeholder = stage_allocated &&
+                                         post_st.st_dev == stage_init_dev &&
+                                         post_st.st_ino == stage_init_ino;
+            rc = untouched_placeholder ? -ENOENT : -EBADMSG;
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    untouched_placeholder
+                        ? "worker exited 0 without creating fresh output artifact"
+                        : "staged output artifact is empty");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return rc;
+        }
+        if (has_pre_out && post_st.st_dev == pre_dev && post_st.st_ino == pre_ino) {
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "stale pre-existing output artifact replayed into stage");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return -EPERM;
+        }
+
+        if (cfg->validate_vpmn) {
+            uint8_t *raw = NULL;
+            size_t raw_len = 0u;
+            uint32_t vflags = cfg->allow_any_hw_target ? XRING_AOT_NBG_F_ALLOW_ANY_TARGET : 0u;
+
+            rc = resolve_launcher_sidecar_path(cfg->output_nbg_path, cfg->sidecar_sha256_path,
+                                               sc_path, sizeof(sc_path));
+            if (rc == 0)
+                rc = xring_aot_check_path(sc_path, true, cfg->check_fs_symlinks);
+            if (rc == 0 && strcmp(sc_path, cfg->output_nbg_path) == 0)
+                rc = -EINVAL;
+            if (rc == 0)
+                rc = split_parent_and_base(sc_path, sc_dir, sizeof(sc_dir), sc_base, sizeof(sc_base));
+            if (rc == 0)
+                rc = xring_aot_read_file_safe(stage_path, XRING_AOT_VPMN_MAX_FILE_BYTES, &raw, &raw_len);
+            if (rc == 0) {
+                rc = xring_aot_nbg_validate(raw, raw_len, vflags, &sum);
+                free(raw);
+            }
+            if (rc == 0) {
+                int ln = snprintf(sc_line, sizeof(sc_line), "%s  %s\n", sum.sha256_hex, out_base);
+                if (ln <= 0 || (size_t)ln >= sizeof(sc_line))
+                    rc = -ENAMETOOLONG;
+                else
+                    sc_line_len = (size_t)ln;
+            }
+            if (rc != 0) {
+                (void)snprintf(res.error_detail, sizeof(res.error_detail),
+                               "staged .nb VPMN or sidecar precheck failed (rc=%d)", rc);
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                close(out_dir_fd);
+                *out_res = res;
+                return rc;
+            }
+            have_sum = true;
+        }
+
+        sfd = openat(out_dir_fd, stage_base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (sfd < 0) {
+            rc = -errno;
+            set_err(res.error_detail, sizeof(res.error_detail), "failed to open staged output for fsync");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return rc;
+        }
+        if (fsync(sfd) != 0) {
+            rc = -errno;
+            close(sfd);
+            set_err(res.error_detail, sizeof(res.error_detail), "fsync failed on staged output");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return rc;
+        }
+        close(sfd);
+
+        if (fstatat(out_dir_fd, out_base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(dst_st.st_mode)) {
+                set_err(res.error_detail, sizeof(res.error_detail),
+                        "publish target output_nbg_path became symlink");
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                close(out_dir_fd);
+                *out_res = res;
+                return -ELOOP;
+            }
+            if (!S_ISREG(dst_st.st_mode)) {
+                rc = S_ISDIR(dst_st.st_mode) ? -EISDIR : -EINVAL;
+                set_err(res.error_detail, sizeof(res.error_detail),
+                        "publish target output_nbg_path is not regular");
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                close(out_dir_fd);
+                *out_res = res;
+                return rc;
+            }
+            dst_exists = true;
+        } else if (errno != ENOENT) {
+            rc = -errno;
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "failed to stat publish target output_nbg_path");
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            close(out_dir_fd);
+            *out_res = res;
+            return rc;
+        }
+
+        /*
+         * B4 three-layer sidecar commit guard:
+         *  1. Pre-check sidecar target kind and pre-stage durable verified .sha256
+         *     in sidecar parent dir BEFORE touching official output_nbg_path.
+         *  2. Create zero-gap hardlink backup of existing output_nbg_path via linkat()
+         *     without ever removing or relocating output_nbg_path.
+         *  3. Commit output_nbg_path and sidecar via renameat(); if sidecar renameat()
+         *     fails, atomically roll back output_nbg_path from backup (or unlink brand-new
+         *     half-commit) and check every unlinkat/rollback return value.
+         */
+        if (have_sum) {
+            struct stat sc_dst_st;
+            int sc_stage_cln_rc = 0;
+
+            if (strcmp(sc_dir, out_dir) == 0) {
+                sc_dir_fd = out_dir_fd;
+                sc_dir_fd_owned = false;
+            } else {
+                sc_dir_fd = openat(AT_FDCWD, sc_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (sc_dir_fd < 0) {
+                    rc = -errno;
+                    set_err(res.error_detail, sizeof(res.error_detail),
+                            "failed to open sidecar parent directory");
+                    record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                    close(out_dir_fd);
+                    *out_res = res;
+                    return rc;
+                }
+                sc_dir_fd_owned = true;
+            }
+
+            if (fstatat(sc_dir_fd, sc_base, &sc_dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (S_ISLNK(sc_dst_st.st_mode)) {
+                    set_err(res.error_detail, sizeof(res.error_detail),
+                            "publish target sidecar path became symlink");
+                    record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                    if (sc_dir_fd_owned) close(sc_dir_fd);
+                    close(out_dir_fd);
+                    *out_res = res;
+                    return -ELOOP;
+                }
+                if (!S_ISREG(sc_dst_st.st_mode)) {
+                    rc = S_ISDIR(sc_dst_st.st_mode) ? -EISDIR : -EINVAL;
+                    set_err(res.error_detail, sizeof(res.error_detail),
+                            "publish target sidecar path is not regular");
+                    record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                    if (sc_dir_fd_owned) close(sc_dir_fd);
+                    close(out_dir_fd);
+                    *out_res = res;
+                    return rc;
+                }
+                if (dst_exists &&
+                    sc_dst_st.st_dev == dst_st.st_dev &&
+                    sc_dst_st.st_ino == dst_st.st_ino) {
+                    set_err(res.error_detail, sizeof(res.error_detail),
+                            "sidecar target aliases output_nbg_path inode");
+                    record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                    if (sc_dir_fd_owned) close(sc_dir_fd);
+                    close(out_dir_fd);
+                    *out_res = res;
+                    return -EINVAL;
+                }
+            } else if (errno != ENOENT) {
+                rc = -errno;
+                set_err(res.error_detail, sizeof(res.error_detail),
+                        "failed to stat publish target sidecar path");
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                if (sc_dir_fd_owned) close(sc_dir_fd);
+                close(out_dir_fd);
+                *out_res = res;
+                return rc;
+            }
+
+            rc = stage_sidecar_output_ops(ops, sc_dir_fd,
+                                          (const uint8_t *)sc_line, sc_line_len,
+                                          stage_sc_base, sizeof(stage_sc_base),
+                                          &sc_stage_cln_rc);
+            if (rc != 0) {
+                (void)snprintf(res.error_detail, sizeof(res.error_detail),
+                               "failed to pre-stage verified sidecar (rc=%d)", rc);
+                if (sc_stage_cln_rc != 0)
+                    record_cleanup_rc(&res, sc_stage_cln_rc);
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                if (sc_dir_fd_owned) close(sc_dir_fd);
+                close(out_dir_fd);
+                *out_res = res;
+                return rc;
+            }
+            stage_sc_allocated = true;
+
+            if (dst_exists) {
+                unsigned int attempt;
+                int link_rc = -EEXIST;
+                for (attempt = 0u; attempt < 64u; attempt++) {
+                    int brc = build_stage_base_with_ext("bak", backup_base, sizeof(backup_base));
+                    if (brc != 0) {
+                        link_rc = brc;
+                        break;
+                    }
+                    errno = 0;
+                    if (ops_linkat(ops, out_dir_fd, out_base, out_dir_fd, backup_base, 0) == 0) {
+                        backup_created = true;
+                        link_rc = 0;
+                        break;
+                    }
+                    if (errno == EEXIST)
+                        continue;
+                    if (errno == ENOENT) {
+                        backup_base[0] = '\0';
+                        dst_exists = false;
+                        link_rc = 0;
+                        break;
+                    }
+                    link_rc = -(errno ? errno : EIO);
+                    backup_base[0] = '\0';
+                    break;
+                }
+                if (link_rc != 0) {
+                    (void)snprintf(res.error_detail, sizeof(res.error_detail),
+                                   "zero-gap hardlink backup of output_nbg_path failed (rc=%d)",
+                                   link_rc);
+                    record_stage_cleanup_error_ops(ops, sc_dir_fd, stage_sc_allocated, stage_sc_base, &res);
+                    record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+                    if (sc_dir_fd_owned) close(sc_dir_fd);
+                    close(out_dir_fd);
+                    *out_res = res;
+                    return link_rc;
+                }
+            }
+        }
+
+        errno = 0;
+        if (ops_renameat(ops, out_dir_fd, stage_base, out_dir_fd, out_base) != 0) {
+            rc = -(errno ? errno : EIO);
+            set_err(res.error_detail, sizeof(res.error_detail),
+                    "atomic renameat publish to output_nbg_path failed");
+            if (backup_created)
+                record_stage_cleanup_error_ops(ops, out_dir_fd, true, backup_base, &res);
+            if (stage_sc_allocated)
+                record_stage_cleanup_error_ops(ops, sc_dir_fd, true, stage_sc_base, &res);
+            record_stage_cleanup_error_ops(ops, out_dir_fd, true, stage_base, &res);
+            if (sc_dir_fd_owned) close(sc_dir_fd);
+            close(out_dir_fd);
+            *out_res = res;
+            return rc;
+        }
+
+        if (have_sum) {
+            errno = 0;
+            if (ops_renameat(ops, sc_dir_fd, stage_sc_base, sc_dir_fd, sc_base) != 0) {
+                int sc_rename_rc = -(errno ? errno : EIO);
+                int rb_rc = 0;
+                int sc_cln_rc;
+
+                if (backup_created) {
+                    errno = 0;
+                    if (ops_renameat(ops, out_dir_fd, backup_base, out_dir_fd, out_base) != 0)
+                        rb_rc = -(errno ? errno : EIO);
+                    else
+                        (void)fsync(out_dir_fd);
+                } else {
+                    errno = 0;
+                    if (ops_unlinkat(ops, out_dir_fd, out_base, 0) != 0 && errno != ENOENT)
+                        rb_rc = -(errno ? errno : EIO);
+                    else
+                        (void)fsync(out_dir_fd);
+                }
+
+                sc_cln_rc = cleanup_staged_output_ops(ops, sc_dir_fd, stage_sc_base);
+                if (rb_rc != 0) {
+                    (void)snprintf(res.error_detail, sizeof(res.error_detail),
+                                   "atomic sidecar renameat failed (rc=%d, rollback_rc=%d)",
+                                   sc_rename_rc, rb_rc);
+                    res.cleanup_rc = rb_rc;
+                } else {
+                    (void)snprintf(res.error_detail, sizeof(res.error_detail),
+                                   "atomic sidecar renameat failed (rc=%d, rolled back)",
+                                   sc_rename_rc);
+                }
+                if (sc_cln_rc != 0)
+                    record_cleanup_rc(&res, sc_cln_rc);
+
+                if (sc_dir_fd_owned) close(sc_dir_fd);
+                close(out_dir_fd);
+                *out_res = res;
+                return sc_rename_rc;
+            }
+
+            if (backup_created) {
+                int bak_cln_rc = cleanup_staged_output_ops(ops, out_dir_fd, backup_base);
+                if (bak_cln_rc != 0) {
+                    (void)fsync(out_dir_fd);
+                    if (sc_dir_fd_owned) {
+                        (void)fsync(sc_dir_fd);
+                        close(sc_dir_fd);
+                    }
+                    close(out_dir_fd);
+                    res.output_fresh = true;
+                    res.vpmn_valid = true;
+                    res.sidecar_written = true;
+                    res.output_bytes = sum.file_size;
+                    memcpy(res.output_sha256, sum.sha256_hex, sizeof(res.output_sha256));
+                    set_err(res.error_detail, sizeof(res.error_detail),
+                            "published output and sidecar but backup unlinkat failed");
+                    record_cleanup_rc(&res, bak_cln_rc);
+                    *out_res = res;
+                    return bak_cln_rc;
+                }
+            }
+
+            (void)fsync(out_dir_fd);
+            if (sc_dir_fd_owned) {
+                (void)fsync(sc_dir_fd);
+                close(sc_dir_fd);
+            }
+            close(out_dir_fd);
+            out_dir_fd = -1;
+
+            res.output_fresh = true;
+            res.vpmn_valid = true;
+            res.sidecar_written = true;
+            res.output_bytes = sum.file_size;
+            memcpy(res.output_sha256, sum.sha256_hex, sizeof(res.output_sha256));
+        } else {
+            (void)fsync(out_dir_fd);
+            close(out_dir_fd);
+            out_dir_fd = -1;
+
+            res.output_fresh = true;
+            res.output_bytes = (uint64_t)post_st.st_size;
+        }
     }
 
     (void)snprintf(res.error_detail, sizeof(res.error_detail), "ok");

@@ -226,7 +226,7 @@ Full offline compilation of arbitrary ONNX/TFLite/TIM-VX graphs into `VPMN` `.nb
 | `IsModelCacheSupported` | `caps.model_cache_supported` | `true` (`VPMN` `.nb` cache buffer) |
 | `PrepareModelFromModelCache` | `xring_npu_nnrt_prepare_from_cache()` | Parses/validates NBG, checks VIP-SRAM quota, retains deterministic cache copy |
 | `IPreparedModel::ExportModelCache` | `xring_npu_nnrt_export_cache()` | Exports byte-exact validated `.nb` cache |
-| `IPreparedModel::Run` | `xring_npu_nnrt_run()` | Strict dtype/rank/shape/byte-size match, W/W & R/W overlap rejection, OPP vote (`LOW=177, MEDIUM=538, HIGH=855, EXTREME=1200 MHz`), synchronous zero-copy execution |
+| `IPreparedModel::Run` | `xring_npu_nnrt_run()` | Strict dtype/rank/shape/byte-size match, W/W & R/W overlap rejection, OPP vote (`LOW=177, MEDIUM=538, HIGH=855, EXTREME=1200 MHz`), synchronous zero-copy execution via VIP9000 independent linking + relocated NTD/VTD/PatchIO 4-phase RPMSG (Fail-Closed `-ENOTSUP` for non-executable containers or unsupported binding shapes; mock backend rejects unbacked NTD/PatchIO with `-EFAULT`) |
 | `IPreparedModel` release | `xring_npu_nnrt_prepared_destroy()` | Unloads model & frees VIP-SRAM; fails `-EBUSY` if jobs are in flight |
 
 ---

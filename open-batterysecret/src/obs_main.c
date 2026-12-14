@@ -64,17 +64,32 @@ _Static_assert(NETLINK_KOBJECT_UEVENT == 15, "Linux NETLINK_KOBJECT_UEVENT must 
 #define OBS_UEVENT_BUF_SIZE 8192u
 
 static volatile sig_atomic_t g_sig_wr_fd = -1;
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_stats_requested = 0;
 
 static void obs_signal_handler(int signo)
 {
     int saved_errno = errno;
+    uint8_t code = 1u;
+    if (signo == SIGUSR1) {
+        g_stats_requested = 1;
+        code = 2u;
+    } else {
+        g_stop_requested = 1;
+        code = 1u;
+    }
     int fd = (int)g_sig_wr_fd;
     if (fd >= 0) {
-        uint8_t code = (signo == SIGUSR1) ? 2u : 1u;
         ssize_t ignored = write(fd, &code, 1u);
         (void)ignored;
     }
     errno = saved_errno;
+}
+
+static bool obs_main_should_stop(void *user)
+{
+    (void)user;
+    return g_stop_requested != 0;
 }
 
 static uint64_t now_monotonic_ms(void)
@@ -332,6 +347,9 @@ typedef struct {
     uint64_t uevent_rx_total;
     uint64_t uevent_rx_relevant;
     uint64_t debounce_flushes;
+    uint64_t event_errors;
+    uint64_t retry_runs;
+    int      last_error;
 } obs_loop_stats_t;
 
 static void write_stats_snapshot(const char *stats_path,
@@ -352,7 +370,7 @@ static void write_stats_snapshot(const char *stats_path,
         return;
     }
 
-    char out[1024];
+    char out[2048];
     int n = snprintf(
         out, sizeof(out),
         "last_action=%s\n"
@@ -383,7 +401,18 @@ static void write_stats_snapshot(const char *stats_path,
         "debounce_flushes=%llu\n"
         "usb_type=%s\n"
         "usb_type_src=%u\n"
-        "soc_guard_blocked=%llu\n",
+        "soc_guard_blocked=%llu\n"
+        "retry_needed=%d\n"
+        "ocp_guard_held_on_err=%llu\n"
+        "ocp_release_fail=%llu\n"
+        "ocp_post_commit_verify=%llu\n"
+        "shutdown_handoff=%llu\n"
+        "shutdown_guard_retained=%llu\n"
+        "shutdown_reason=%s\n"
+        "shutdown_demote_confirmed=%d\n"
+        "event_errors=%llu\n"
+        "retry_runs=%llu\n"
+        "last_error=%d\n",
         obs_action_name(eng->st.last_action),
         eng->st.fg_auth_done ? 1 : 0,
         eng->st.session_handled ? 1 : 0,
@@ -412,7 +441,18 @@ static void write_stats_snapshot(const char *stats_path,
         (unsigned long long)ls->debounce_flushes,
         obs_usb_type_name(eng->st.last_usb_type),
         (unsigned int)eng->st.last_usb_type_src,
-        (unsigned long long)eng->st.soc_guard_blocked_count);
+        (unsigned long long)eng->st.soc_guard_blocked_count,
+        eng->st.retry_needed ? 1 : 0,
+        (unsigned long long)eng->st.ocp_guard_held_on_err_count,
+        (unsigned long long)eng->st.ocp_release_fail_count,
+        (unsigned long long)eng->st.ocp_post_commit_verify_count,
+        (unsigned long long)eng->st.shutdown_handoff_count,
+        (unsigned long long)eng->st.shutdown_guard_retained_count,
+        obs_shutdown_reason_name(eng->st.last_shutdown_reason),
+        eng->st.last_shutdown_demote_confirmed ? 1 : 0,
+        (unsigned long long)ls->event_errors,
+        (unsigned long long)ls->retry_runs,
+        ls->last_error);
     if (n <= 0 || (size_t)n >= sizeof(out)) {
         close(dirfd);
         return;
@@ -463,6 +503,60 @@ static void write_stats_snapshot(const char *stats_path,
     close(dirfd);
 }
 
+static void drain_sig_pipe(int fd, bool *stop_req, bool *stats_req)
+{
+    uint8_t sig_codes[32];
+    for (;;) {
+        ssize_t sr = read(fd, sig_codes, sizeof(sig_codes));
+        if (sr <= 0) {
+            break;
+        }
+        for (ssize_t k = 0; k < sr; ++k) {
+            if (sig_codes[k] == 1u) {
+                *stop_req = true;
+            } else if (sig_codes[k] == 2u) {
+                *stats_req = true;
+            }
+        }
+    }
+}
+
+static void obs_record_event_result(const obs_engine_t *eng,
+                                    obs_loop_stats_t *ls,
+                                    const char *phase,
+                                    int rc,
+                                    unsigned int retry_attempts,
+                                    unsigned int max_retry_attempts,
+                                    uint64_t retry_interval_ms,
+                                    bool *retry_armed,
+                                    uint64_t *retry_deadline_ms)
+{
+    if (rc != 0) {
+        ls->event_errors++;
+        ls->last_error = rc;
+        fprintf(stderr,
+                "open-batterysecret: %s failed (rc=%d: %s, action=%s, retry_needed=%d)\n",
+                phase ? phase : "event",
+                rc,
+                strerror((rc < 0) ? -rc : rc),
+                obs_action_name(eng->st.last_action),
+                eng->st.retry_needed ? 1 : 0);
+    } else {
+        ls->last_error = 0;
+    }
+
+    bool should_retry = !g_stop_requested &&
+                        (eng->st.retry_needed ||
+                         (rc != 0 && !eng->st.session_handled &&
+                          rc != -EINVAL && rc != -EINTR));
+    if (should_retry && retry_attempts < max_retry_attempts) {
+        *retry_armed = true;
+        *retry_deadline_ms = now_monotonic_ms() + retry_interval_ms;
+    } else {
+        *retry_armed = false;
+    }
+}
+
 static bool parse_u32_arg(const char *s, uint32_t *out)
 {
     if (!s || s[0] < '0' || s[0] > '9') {
@@ -491,12 +585,12 @@ static void print_usage(const char *prog)
             "  --no-remove-comp        Skip cmd=7 REMOVE_COMPENSATION\n"
             "  --no-dr-swap            Do not request host data_role on 0x2717\n"
             "  --no-generic-pps        Disable 3rd-party PPS unlock/guardrail\n"
-            "  --ocp-deduct-ma N       FCC deduction for 3000-4199mA 20V PPS (default: 800)\n"
+            "  --ocp-deduct-ma N       FCC deduction for 3000-4199mA 20V PPS (min: %u, max: %u, default: %u)\n"
             "  --max-soc N             Optional Fail-Closed high-SOC ceiling 1..100 (0=off, default: 0)\n"
-            "  --debounce-ms N         Uevent edge debounce window ms (default: 80)\n"
-            "  --fg-wait-ms N          Fuelgauge verify_digest wait ms (default: 450)\n"
-            "  --vdm-poll-ms N         Active UVDM reply poll interval ms (default: 10)\n"
-            "  --dr-swap-poll-ms N     DR_Swap reply poll interval ms (default: 100)\n"
+            "  --debounce-ms N         Uevent edge debounce window ms (0..%u, default: 80)\n"
+            "  --fg-wait-ms N          Fuelgauge verify_digest wait ms (0..%u, default: 450)\n"
+            "  --vdm-poll-ms N         Active UVDM reply poll interval ms (1..%u, default: 10)\n"
+            "  --dr-swap-poll-ms N     DR_Swap reply poll interval ms (1..%u, default: 100)\n"
             "  --pd-slot N             Force PD key slot 0..9 (default: random)\n"
             "  --uevent-sock PATH      Use AF_UNIX SOCK_DGRAM test uevent feed\n"
             "  --stats-file PATH       Write status/counters snapshot on events & SIGUSR1\n"
@@ -504,16 +598,28 @@ static void print_usage(const char *prog)
             "  --once                  Run startup pass once and exit\n"
             "  --verbose               Enable stderr event logs\n"
             "  --help                  Show this message\n",
-            prog ? prog : "open-batterysecret");
+            prog ? prog : "open-batterysecret",
+            OBS_PLATFORM_DIV4_MIN_OCP_DEDUCT_MA,
+            OBS_PLATFORM_DIV4_MAX_FCC_MA,
+            OBS_PLATFORM_DIV4_MIN_OCP_DEDUCT_MA,
+            OBS_MAX_DEBOUNCE_MS,
+            OBS_MAX_FG_DIGEST_WAIT_MS,
+            OBS_MAX_VDM_POLL_MS,
+            OBS_MAX_DR_SWAP_POLL_MS);
 }
 
 int main(int argc, char **argv)
 {
     /* Ensure native 0644 permissions on any created lock/stats file with zero fchmod/chmod */
     umask(0022);
+    g_sig_wr_fd = -1;
+    g_stop_requested = 0;
+    g_stats_requested = 0;
 
     obs_config_t cfg;
     obs_config_init_defaults(&cfg);
+    cfg.should_stop_fn = obs_main_should_stop;
+    cfg.should_stop_user = NULL;
 
     const char *key_file = NULL;
     const char *uevent_sock_path = NULL;
@@ -555,7 +661,13 @@ int main(int argc, char **argv)
         } else if (strcmp(arg, "--no-generic-pps") == 0) {
             cfg.enable_generic_pps = false;
         } else if (strcmp(arg, "--ocp-deduct-ma") == 0 && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], &cfg.div4_ocp_fcc_deduct_ma)) {
+            if (!parse_u32_arg(argv[++i], &cfg.div4_ocp_fcc_deduct_ma) ||
+                cfg.div4_ocp_fcc_deduct_ma < OBS_PLATFORM_DIV4_MIN_OCP_DEDUCT_MA ||
+                cfg.div4_ocp_fcc_deduct_ma > OBS_PLATFORM_DIV4_MAX_FCC_MA) {
+                fprintf(stderr,
+                        "open-batterysecret: --ocp-deduct-ma must be in [%u..%u] mA\n",
+                        OBS_PLATFORM_DIV4_MIN_OCP_DEDUCT_MA,
+                        OBS_PLATFORM_DIV4_MAX_FCC_MA);
                 return 2;
             }
         } else if (strcmp(arg, "--max-soc") == 0 && i + 1 < argc) {
@@ -564,21 +676,33 @@ int main(int argc, char **argv)
                 return 2;
             }
         } else if (strcmp(arg, "--debounce-ms") == 0 && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], &cfg.debounce_ms)) {
+            if (!parse_u32_arg(argv[++i], &cfg.debounce_ms) ||
+                cfg.debounce_ms > OBS_MAX_DEBOUNCE_MS) {
+                fprintf(stderr, "open-batterysecret: --debounce-ms must be in [0..%u] ms\n",
+                        OBS_MAX_DEBOUNCE_MS);
                 return 2;
             }
         } else if (strcmp(arg, "--fg-wait-ms") == 0 && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], &cfg.fg_digest_wait_ms)) {
+            if (!parse_u32_arg(argv[++i], &cfg.fg_digest_wait_ms) ||
+                cfg.fg_digest_wait_ms > OBS_MAX_FG_DIGEST_WAIT_MS) {
+                fprintf(stderr, "open-batterysecret: --fg-wait-ms must be in [0..%u] ms\n",
+                        OBS_MAX_FG_DIGEST_WAIT_MS);
                 return 2;
             }
         } else if (strcmp(arg, "--vdm-poll-ms") == 0 && i + 1 < argc) {
             if (!parse_u32_arg(argv[++i], &cfg.vdm_poll_interval_ms) ||
-                cfg.vdm_poll_interval_ms == 0u) {
+                cfg.vdm_poll_interval_ms == 0u ||
+                cfg.vdm_poll_interval_ms > OBS_MAX_VDM_POLL_MS) {
+                fprintf(stderr, "open-batterysecret: --vdm-poll-ms must be in [1..%u] ms\n",
+                        OBS_MAX_VDM_POLL_MS);
                 return 2;
             }
         } else if (strcmp(arg, "--dr-swap-poll-ms") == 0 && i + 1 < argc) {
             if (!parse_u32_arg(argv[++i], &cfg.dr_swap_poll_interval_ms) ||
-                cfg.dr_swap_poll_interval_ms == 0u) {
+                cfg.dr_swap_poll_interval_ms == 0u ||
+                cfg.dr_swap_poll_interval_ms > OBS_MAX_DR_SWAP_POLL_MS) {
+                fprintf(stderr, "open-batterysecret: --dr-swap-poll-ms must be in [1..%u] ms\n",
+                        OBS_MAX_DR_SWAP_POLL_MS);
                 return 2;
             }
         } else if (strcmp(arg, "--pd-slot") == 0 && i + 1 < argc) {
@@ -602,6 +726,11 @@ int main(int argc, char **argv)
             print_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (obs_config_validate(&cfg) != 0) {
+        fprintf(stderr, "open-batterysecret: invalid safety configuration invariants\n");
+        return 2;
     }
 
     int lock_fd = -1;
@@ -660,8 +789,16 @@ int main(int argc, char **argv)
     }
 
     obs_engine_t eng;
-    obs_engine_init(&eng, &cfg, &keys);
+    int init_rc = obs_engine_init(&eng, &cfg, &keys);
     obs_keyset_zero(&keys);
+    if (init_rc != 0) {
+        fprintf(stderr, "open-batterysecret: engine init rejected invalid config (rc=%d)\n",
+                init_rc);
+        if (lock_fd >= 0) {
+            close(lock_fd);
+        }
+        return 2;
+    }
 
     obs_loop_stats_t lstats;
     memset(&lstats, 0, sizeof(lstats));
@@ -672,7 +809,26 @@ int main(int argc, char **argv)
     bool uev_sock_bound = false;
 
     if (run_once) {
-        (void)obs_engine_startup(&eng);
+        struct sigaction once_sa;
+        memset(&once_sa, 0, sizeof(once_sa));
+        once_sa.sa_handler = obs_signal_handler;
+        sigemptyset(&once_sa.sa_mask);
+        once_sa.sa_flags = 0;
+        if (sigaction(SIGINT, &once_sa, NULL) != 0 ||
+            sigaction(SIGTERM, &once_sa, NULL) != 0) {
+            fprintf(stderr, "open-batterysecret: sigaction failed: %s\n", strerror(errno));
+            exit_rc = 1;
+            goto cleanup;
+        }
+        int start_rc = obs_engine_startup(&eng);
+        if (start_rc != 0) {
+            lstats.event_errors++;
+            lstats.last_error = start_rc;
+            fprintf(stderr, "open-batterysecret: --once startup failed (rc=%d: %s, action=%s)\n",
+                    start_rc, strerror((start_rc < 0) ? -start_rc : start_rc),
+                    obs_action_name(eng.st.last_action));
+            exit_rc = 1;
+        }
         write_stats_snapshot(stats_file, &eng, &lstats);
         goto cleanup;
     }
@@ -684,12 +840,16 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < 2; ++i) {
         int fl = fcntl(sig_pipe[i], F_GETFL, 0);
-        if (fl >= 0) {
-            (void)fcntl(sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        if (fl < 0 || fcntl(sig_pipe[i], F_SETFL, fl | O_NONBLOCK) != 0) {
+            fprintf(stderr, "open-batterysecret: fcntl O_NONBLOCK failed: %s\n", strerror(errno));
+            exit_rc = 1;
+            goto cleanup;
         }
         int fdfl = fcntl(sig_pipe[i], F_GETFD, 0);
-        if (fdfl >= 0) {
-            (void)fcntl(sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+        if (fdfl < 0 || fcntl(sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC) != 0) {
+            fprintf(stderr, "open-batterysecret: fcntl FD_CLOEXEC failed: %s\n", strerror(errno));
+            exit_rc = 1;
+            goto cleanup;
         }
     }
     g_sig_wr_fd = sig_pipe[1];
@@ -699,9 +859,13 @@ int main(int argc, char **argv)
     sa.sa_handler = obs_signal_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
-    (void)sigaction(SIGINT, &sa, NULL);
-    (void)sigaction(SIGTERM, &sa, NULL);
-    (void)sigaction(SIGUSR1, &sa, NULL);
+    if (sigaction(SIGINT, &sa, NULL) != 0 ||
+        sigaction(SIGTERM, &sa, NULL) != 0 ||
+        sigaction(SIGUSR1, &sa, NULL) != 0) {
+        fprintf(stderr, "open-batterysecret: sigaction failed: %s\n", strerror(errno));
+        exit_rc = 1;
+        goto cleanup;
+    }
 
     if (uevent_sock_path) {
         uev_fd = open_unix_test_uevent_sock(uevent_sock_path);
@@ -717,8 +881,26 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    char uev_buf[OBS_UEVENT_BUF_SIZE];
+    bool stop_requested = false;
+    bool debounce_armed = false;
+    uint64_t debounce_first_ms = 0u;
+    uint64_t debounce_deadline_ms = 0u;
+    uint64_t debounce_span_ms = (uint64_t)cfg.debounce_ms * 4ULL;
+    uint64_t debounce_max_span_ms = (debounce_span_ms > 500ULL) ? debounce_span_ms : 500ULL;
+    unsigned int retry_attempts = 0u;
+    const unsigned int max_retry_attempts = 5u;
+    uint64_t retry_interval_ms = (cfg.debounce_ms > 100u) ? (uint64_t)cfg.debounce_ms : 100ULL;
+    bool retry_armed = false;
+    uint64_t retry_deadline_ms = 0u;
+
     /* Run initial startup pass once BEFORE entering pure poll(-1) idle wait */
-    (void)obs_engine_startup(&eng);
+    {
+        int start_rc = obs_engine_startup(&eng);
+        obs_record_event_result(&eng, &lstats, "startup", start_rc,
+                                retry_attempts, max_retry_attempts, retry_interval_ms,
+                                &retry_armed, &retry_deadline_ms);
+    }
     write_stats_snapshot(stats_file, &eng, &lstats);
 
     if (cfg.verbose) {
@@ -727,20 +909,26 @@ int main(int argc, char **argv)
                 eng.keys.fg_key_count, eng.keys.pd_valid_slot_count);
     }
 
-    char uev_buf[OBS_UEVENT_BUF_SIZE];
-    bool stop_requested = false;
-    bool debounce_armed = false;
-    uint64_t debounce_first_ms = 0u;
-    uint64_t debounce_deadline_ms = 0u;
-    uint64_t debounce_span_ms = (uint64_t)cfg.debounce_ms * 4ULL;
-    uint64_t debounce_max_span_ms = (debounce_span_ms > 500ULL) ? debounce_span_ms : 500ULL;
-
-    while (!stop_requested) {
+    while (!stop_requested && !g_stop_requested) {
+        if (g_stats_requested) {
+            g_stats_requested = 0;
+            write_stats_snapshot(stats_file, &eng, &lstats);
+        }
         int timeout_ms = -1;
+        uint64_t next_dl_ms = 0u;
+        bool has_dl = false;
         if (debounce_armed) {
+            next_dl_ms = debounce_deadline_ms;
+            has_dl = true;
+        }
+        if (retry_armed && (!has_dl || retry_deadline_ms < next_dl_ms)) {
+            next_dl_ms = retry_deadline_ms;
+            has_dl = true;
+        }
+        if (has_dl) {
             uint64_t now = now_monotonic_ms();
-            if (debounce_deadline_ms > now) {
-                uint64_t rem = debounce_deadline_ms - now;
+            if (next_dl_ms > now) {
+                uint64_t rem = next_dl_ms - now;
                 timeout_ms = (rem > 60000u) ? 60000 : (int)rem;
             } else {
                 timeout_ms = 0;
@@ -758,6 +946,17 @@ int main(int argc, char **argv)
         int prc = poll(pfds, 2, timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) {
+                bool sig_stats = false;
+                drain_sig_pipe(sig_pipe[0], &stop_requested, &sig_stats);
+                if (stop_requested || g_stop_requested) {
+                    stop_requested = true;
+                    break;
+                }
+                if (sig_stats || g_stats_requested) {
+                    g_stats_requested = 0;
+                    lstats.poll_wakeups++;
+                    write_stats_snapshot(stats_file, &eng, &lstats);
+                }
                 continue;
             }
             exit_rc = 1;
@@ -769,24 +968,21 @@ int main(int argc, char **argv)
         }
 
         if (prc > 0 && (pfds[0].revents & POLLIN)) {
-            uint8_t sig_codes[32];
-            for (;;) {
-                ssize_t sr = read(sig_pipe[0], sig_codes, sizeof(sig_codes));
-                if (sr <= 0) {
-                    break;
-                }
-                for (ssize_t k = 0; k < sr; ++k) {
-                    if (sig_codes[k] == 1u) {
-                        stop_requested = true;
-                    } else if (sig_codes[k] == 2u) {
-                        /* SIGUSR1 snapshot: write counters without touching sysfs */
-                        write_stats_snapshot(stats_file, &eng, &lstats);
-                    }
-                }
+            bool sig_stats = false;
+            drain_sig_pipe(sig_pipe[0], &stop_requested, &sig_stats);
+            if (sig_stats || g_stats_requested) {
+                /* SIGUSR1 snapshot: write counters without touching sysfs */
+                g_stats_requested = 0;
+                write_stats_snapshot(stats_file, &eng, &lstats);
             }
-            if (stop_requested) {
-                break;
-            }
+        }
+        if (stop_requested || g_stop_requested) {
+            stop_requested = true;
+            break;
+        }
+        if (g_stats_requested) {
+            g_stats_requested = 0;
+            write_stats_snapshot(stats_file, &eng, &lstats);
         }
 
         if (prc > 0 && (pfds[1].revents & (POLLHUP | POLLNVAL))) {
@@ -811,6 +1007,9 @@ int main(int argc, char **argv)
                         break;
                     }
                     if (errno == EINTR) {
+                        if (g_stop_requested) {
+                            break;
+                        }
                         continue;
                     }
                     if (errno == ENOBUFS) {
@@ -830,10 +1029,20 @@ int main(int argc, char **argv)
                 }
             }
 
+            if (g_stop_requested) {
+                stop_requested = true;
+                break;
+            }
+
             if (saw_relevant) {
+                retry_attempts = 0u;
                 if (cfg.debounce_ms == 0u) {
-                    (void)obs_engine_on_event(&eng);
+                    int ev_rc = obs_engine_on_event(&eng);
                     lstats.debounce_flushes++;
+                    obs_record_event_result(&eng, &lstats, "event", ev_rc,
+                                            retry_attempts, max_retry_attempts,
+                                            retry_interval_ms, &retry_armed,
+                                            &retry_deadline_ms);
                     write_stats_snapshot(stats_file, &eng, &lstats);
                 } else {
                     uint64_t now = now_monotonic_ms();
@@ -848,11 +1057,20 @@ int main(int argc, char **argv)
             }
         }
 
+        if (g_stop_requested) {
+            stop_requested = true;
+            break;
+        }
+
         if (debounce_armed && now_monotonic_ms() >= debounce_deadline_ms) {
             debounce_armed = false;
             debounce_first_ms = 0u;
-            (void)obs_engine_on_event(&eng);
+            int ev_rc = obs_engine_on_event(&eng);
             lstats.debounce_flushes++;
+            obs_record_event_result(&eng, &lstats, "debounce", ev_rc,
+                                    retry_attempts, max_retry_attempts,
+                                    retry_interval_ms, &retry_armed,
+                                    &retry_deadline_ms);
             write_stats_snapshot(stats_file, &eng, &lstats);
             if (cfg.verbose) {
                 fprintf(stderr, "open-batterysecret: event action=%s reads=%llu writes=%llu\n",
@@ -860,10 +1078,19 @@ int main(int argc, char **argv)
                         (unsigned long long)eng.io.read_ops,
                         (unsigned long long)eng.io.write_ops);
             }
+        } else if (retry_armed && !debounce_armed && now_monotonic_ms() >= retry_deadline_ms) {
+            retry_armed = false;
+            retry_attempts++;
+            lstats.retry_runs++;
+            int ev_rc = obs_engine_on_event(&eng);
+            lstats.debounce_flushes++;
+            obs_record_event_result(&eng, &lstats, "retry", ev_rc,
+                                    retry_attempts, max_retry_attempts,
+                                    retry_interval_ms, &retry_armed,
+                                    &retry_deadline_ms);
+            write_stats_snapshot(stats_file, &eng, &lstats);
         }
     }
-
-    write_stats_snapshot(stats_file, &eng, &lstats);
 
 cleanup:
     g_sig_wr_fd = -1;
@@ -878,6 +1105,37 @@ cleanup:
     }
     if (sig_pipe[1] >= 0) {
         close(sig_pipe[1]);
+    }
+    /*
+     * Explicit shutdown handoff BEFORE releasing singleton lock and destroying keys (P1-04):
+     * Confirms safe release only on verified physical unplug or confirmed complete non-DIV_4
+     * state with no pending retry/vp clear; under load, missing caps, or unknown online state
+     * maintains conservative OCP thermal limit protection without zeroing wired_chg_curr.
+     */
+    if (eng.st.config_valid) {
+        int ho_rc = obs_engine_shutdown_handoff(&eng);
+        if (ho_rc != 0) {
+            lstats.event_errors++;
+            lstats.last_error = ho_rc;
+            fprintf(stderr,
+                    "open-batterysecret: shutdown handoff failed (rc=%d: %s, reason=%s, demote_confirmed=%d, guard_active=%d, applied_ua=%lld)\n",
+                    ho_rc, strerror((ho_rc < 0) ? -ho_rc : ho_rc),
+                    obs_shutdown_reason_name(eng.st.last_shutdown_reason),
+                    eng.st.last_shutdown_demote_confirmed ? 1 : 0,
+                    eng.st.ocp_guard_active ? 1 : 0,
+                    (long long)eng.st.ocp_guard_applied_ua);
+            if (exit_rc == 0) {
+                exit_rc = 1;
+            }
+        } else if (eng.st.ocp_guard_active || cfg.verbose) {
+            fprintf(stderr,
+                    "open-batterysecret: shutdown handoff complete (reason=%s, demote_confirmed=%d, guard_active=%d, applied_ua=%lld)\n",
+                    obs_shutdown_reason_name(eng.st.last_shutdown_reason),
+                    eng.st.last_shutdown_demote_confirmed ? 1 : 0,
+                    eng.st.ocp_guard_active ? 1 : 0,
+                    (long long)eng.st.ocp_guard_applied_ua);
+        }
+        write_stats_snapshot(stats_file, &eng, &lstats);
     }
     if (lock_fd >= 0) {
         close(lock_fd);

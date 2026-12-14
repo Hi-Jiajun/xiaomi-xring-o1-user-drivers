@@ -260,18 +260,6 @@ XRING_NPU_API int xring_npu_vip_calc_sizes(const uint8_t *nbg_buf, size_t nbg_le
         info.hw_target != cfg->hw_target)
         return -EBADMSG;
 
-    memset(&sz, 0, sizeof(sz));
-    sz.core_count = info.nbg_core_count;
-    if (sz.core_count == 0u || sz.core_count > cfg->core_count)
-        return -ENOTSUP;
-    {
-        uint64_t cfg_vip_quota = 0u;
-        for (i = 0u; i < sz.core_count; i++)
-            cfg_vip_quota += (uint64_t)cfg->vip_sram_size[i];
-        if ((uint64_t)info.vip_sram_size > cfg_vip_quota)
-            return -ENOMEM;
-    }
-
     sec_ops = &info.sections[XRING_NPU_NBG_SEC_OPERATIONS];
     sec_nn = &info.sections[XRING_NPU_NBG_SEC_NN_OP_DATA];
     sec_sh_ops = &info.sections[XRING_NPU_NBG_SEC_SH_OP_DATA];
@@ -284,6 +272,18 @@ XRING_NPU_API int xring_npu_vip_calc_sizes(const uint8_t *nbg_buf, size_t nbg_le
     /* Non-executable metadata/synthetic NBG containers have empty STATES_TABLE -> -ENOTSUP. */
     if (sec_states_tbl->size == 0u || sec_states_data->size == 0u)
         return -ENOTSUP;
+
+    memset(&sz, 0, sizeof(sz));
+    sz.core_count = info.nbg_core_count;
+    if (sz.core_count == 0u || sz.core_count > cfg->core_count)
+        return -ENOTSUP;
+    {
+        uint64_t cfg_vip_quota = 0u;
+        for (i = 0u; i < sz.core_count; i++)
+            cfg_vip_quota += (uint64_t)cfg->vip_sram_size[i];
+        if ((uint64_t)info.vip_sram_size > cfg_vip_quota)
+            return -ENOMEM;
+    }
 
     patch_total = sec_pa->size / XRING_NPU_NBG_PATCH_ENTRY_BYTES;
     if (patch_total > XRING_NPU_VIP_MAX_PATCHES)

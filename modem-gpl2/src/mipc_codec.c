@@ -402,6 +402,185 @@ int mipc_session_begin(mipc_session_table_t *tbl, uint8_t sim_ps_id, uint16_t ms
     return 0;
 }
 
+static bool is_printable_cstr(const uint8_t *val, size_t len)
+{
+    if (!val || len < 2u || val[len - 1u] != 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i + 1u < len; i++) {
+        uint8_t c = val[i];
+        if (c == '\r' || c == '\n' || c == '\t') {
+            continue;
+        }
+        if (c < 0x20u || c > 0x7Eu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool at_line_contains(const char *line, size_t len,
+                             const char *tok, size_t tok_len)
+{
+    if (!line || !tok || tok_len == 0u || len < tok_len) {
+        return false;
+    }
+    for (size_t i = 0u; i + tok_len <= len; i++) {
+        if (memcmp(line + i, tok, tok_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool at_line_is_error(const char *line, size_t len)
+{
+    if (!line || len == 0u) {
+        return false;
+    }
+    if (at_line_contains(line, len, "ERROR", 5u)) {
+        return true;
+    }
+    if ((len == 10u && memcmp(line, "NO CARRIER", 10u) == 0) ||
+        (len == 11u && memcmp(line, "NO DIALTONE", 11u) == 0) ||
+        (len == 9u && memcmp(line, "NO ANSWER", 9u) == 0) ||
+        (len == 4u && memcmp(line, "BUSY", 4u) == 0) ||
+        (len == 19u && memcmp(line, "COMMAND NOT SUPPORT", 19u) == 0)) {
+        return true;
+    }
+    return false;
+}
+
+bool mipc_at_response_is_ok(const char *s, size_t len)
+{
+    bool saw_ok = false;
+    size_t i = 0u;
+
+    if (!s || len == 0u) {
+        return false;
+    }
+    for (size_t k = 0u; k < len; k++) {
+        uint8_t c = (uint8_t)s[k];
+        if (c == '\r' || c == '\n' || c == '\t') {
+            continue;
+        }
+        if (c < 0x20u || c > 0x7Eu) {
+            return false;
+        }
+    }
+    while (i < len) {
+        while (i < len && (s[i] == '\r' || s[i] == '\n')) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        size_t start = i;
+        while (i < len && s[i] != '\r' && s[i] != '\n') {
+            i++;
+        }
+        size_t line_len = i - start;
+        const char *line = s + start;
+
+        /* Any non-empty line after canonical final OK invalidates termination */
+        if (saw_ok) {
+            return false;
+        }
+        if (at_line_is_error(line, line_len)) {
+            return false;
+        }
+        if (line_len == 2u && line[0] == 'O' && line[1] == 'K') {
+            saw_ok = true;
+        }
+    }
+    return saw_ok;
+}
+
+int mipc_msg_result_ok(const mipc_decoded_msg_t *msg, uint32_t *out_code)
+{
+    const mipc_tlv_view_t *tv = NULL;
+
+    if (out_code) {
+        *out_code = 0u;
+    }
+    if (!msg) {
+        return -EINVAL;
+    }
+    for (size_t i = 0u; i < msg->tlv_count; i++) {
+        if (msg->tlvs[i].key == MIPC_T_RESULT) {
+            if (tv != NULL) {
+                return -EBADMSG;
+            }
+            tv = &msg->tlvs[i];
+        }
+    }
+    if (!tv) {
+        return -ENOENT;
+    }
+    if (tv->is_array || tv->wire_len == 0u) {
+        return -EBADMSG;
+    }
+    if (msg->hdr.msg_id == MIPC_SYS_AT_REQ) {
+        if (tv->body_len == 4u && !is_printable_cstr(tv->val, tv->body_len)) {
+            uint32_t code = modem_get_le32(tv->val);
+            if (out_code) {
+                *out_code = code;
+            }
+            return (code == 0u) ? 0 : -EIO;
+        }
+        if (is_printable_cstr(tv->val, tv->body_len)) {
+            if (mipc_at_response_is_ok((const char *)tv->val,
+                                       (size_t)tv->body_len - 1u)) {
+                return 0;
+            }
+            if (out_code) {
+                *out_code = 1u;
+            }
+            return -EIO;
+        }
+        return -EBADMSG;
+    }
+    if (tv->body_len != 4u) {
+        return -EBADMSG;
+    }
+    {
+        uint32_t code = modem_get_le32(tv->val);
+        if (out_code) {
+            *out_code = code;
+        }
+        return (code == 0u) ? 0 : -EIO;
+    }
+}
+
+int mipc_validate_response(const mipc_decoded_msg_t *msg,
+                           uint16_t expected_txid,
+                           uint16_t expected_msg_id,
+                           uint8_t expected_sim_ps_id,
+                           bool require_ok_result,
+                           uint32_t *out_result_code)
+{
+    if (out_result_code) {
+        *out_result_code = 0u;
+    }
+    if (!msg || expected_txid == 0u || expected_txid == MIPC_TXID_UNSOL ||
+        mipc_msg_is_unsolicited(expected_msg_id)) {
+        return -EINVAL;
+    }
+    if (msg->hdr.reserved0 != 0u || msg->hdr.hdr_flags != 0u) {
+        return -EBADMSG;
+    }
+    if (mipc_msg_is_unsolicited(msg->hdr.msg_id) ||
+        msg->hdr.txid != expected_txid ||
+        msg->hdr.msg_id != expected_msg_id ||
+        msg->hdr.sim_ps_id != expected_sim_ps_id) {
+        return -EBADMSG;
+    }
+    if (require_ok_result) {
+        return mipc_msg_result_ok(msg, out_result_code);
+    }
+    return 0;
+}
+
 int mipc_session_complete(mipc_session_table_t *tbl, uint16_t txid,
                           mipc_pending_tx_t *out_tx)
 {
@@ -411,6 +590,36 @@ int mipc_session_complete(mipc_session_table_t *tbl, uint16_t txid,
     pthread_mutex_lock(&tbl->lock);
     for (size_t i = 0u; i < MIPC_SESSION_MAX_SLOTS; i++) {
         if (tbl->slots[i].in_use && tbl->slots[i].txid == txid) {
+            if (out_tx) {
+                *out_tx = tbl->slots[i];
+            }
+            memset(&tbl->slots[i], 0, sizeof(tbl->slots[i]));
+            if (tbl->active_count > 0u) {
+                tbl->active_count--;
+            }
+            pthread_mutex_unlock(&tbl->lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&tbl->lock);
+    return -ENOENT;
+}
+
+int mipc_session_complete_match(mipc_session_table_t *tbl, uint16_t txid,
+                                uint16_t msg_id, uint8_t sim_ps_id,
+                                mipc_pending_tx_t *out_tx)
+{
+    if (!tbl || !tbl->initialized || txid == 0u || txid == MIPC_TXID_UNSOL ||
+        mipc_msg_is_unsolicited(msg_id)) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&tbl->lock);
+    for (size_t i = 0u; i < MIPC_SESSION_MAX_SLOTS; i++) {
+        if (tbl->slots[i].in_use && tbl->slots[i].txid == txid) {
+            if (tbl->slots[i].msg_id != msg_id || tbl->slots[i].sim_ps_id != sim_ps_id) {
+                pthread_mutex_unlock(&tbl->lock);
+                return -EBADMSG;
+            }
             if (out_tx) {
                 *out_tx = tbl->slots[i];
             }
