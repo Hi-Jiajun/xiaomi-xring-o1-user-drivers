@@ -27,7 +27,7 @@ ALLOW_GPL_DIRS = ("modem-" + "gpl2", "vpu-enc-" + "gpl2",)
 ALLOW_GPL_FILES = ()
 
 RX_HOST_HOME = re.compile(
-    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
+    r"(?<![A-Za-z0-9_./-])/home/(?!(?:runner|ubuntu|user|debian|paeonia|paeoniaos|uniohos|builder|dev|yourname)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"
 )
 RX_MACOS_HOME = re.compile(
     r"(?<![A-Za-z0-9_./-])/Users/(?!(?:runner|user|yourname|currentUser)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+"

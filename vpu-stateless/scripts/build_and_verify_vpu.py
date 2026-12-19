@@ -105,10 +105,10 @@ def run_cmd(cmd: list[str | Path], *, env: dict[str, str] | None = None,
 def resolve_ohos_toolchain(args: argparse.Namespace) -> tuple[Path, list[str], Path, Path]:
     home = Path.home()
     llvm_root = Path(args.llvm_root) if args.llvm_root else (
-        home / "uniohos-toolchains/llvm"
+        home / "paeonia-toolchains/llvm"
     )
     sysroot = Path(args.ohos_sysroot) if args.ohos_sysroot else (
-        home / ".cache/uniohos-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot"
+        home / ".cache/paeonia-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot"
     )
     inc_flags: list[str] = []
     if (sysroot / "usr/include/aarch64-linux-ohos").is_dir():

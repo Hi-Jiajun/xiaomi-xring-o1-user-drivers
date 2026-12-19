@@ -107,19 +107,19 @@ def compiler_supports_flag(compiler: str, flag: str, work_dir: Path) -> bool:
 def resolve_toolchains(args: argparse.Namespace) -> dict[str, Path | list[str] | None]:
     home = Path.home()
     llvm_root = Path(args.llvm_root) if args.llvm_root else (
-        home / "uniohos-toolchains/llvm"
+        home / "paeonia-toolchains/llvm"
     )
     ohos_sysroot = Path(args.ohos_sysroot) if args.ohos_sysroot else (
-        home / ".cache/uniohos-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot"
+        home / ".cache/paeonia-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/sysroot"
     )
     ohos_libc = Path(args.ohos_libc) if args.ohos_libc else (
         ohos_sysroot / "usr/lib/aarch64-linux-ohos/libc.so"
     )
     ohos_libcxx = Path(args.ohos_libcxx) if args.ohos_libcxx else (
-        home / ".cache/uniohos-tmp/emu107/all/@hw-ae-business+sdk-facade/libs/arm64-v8a/libc++_shared.so"
+        home / ".cache/paeonia-tmp/emu107/all/@hw-ae-business+sdk-facade/libs/arm64-v8a/libc++_shared.so"
     )
     ohos_ld_musl = Path(args.ohos_ld_musl) if args.ohos_ld_musl else (
-        home / ".cache/uniohos-tmp/cmm115_ioctl_audit/sys_lib/ld-musl-aarch64.so.1"
+        home / ".cache/paeonia-tmp/cmm115_ioctl_audit/sys_lib/ld-musl-aarch64.so.1"
     )
     android_ndk = Path(args.android_ndk) if args.android_ndk else (
         home / ".local/share/androidsdk/android-ndk"
