@@ -7,7 +7,7 @@
 > **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Drivers Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
 > **Zero Proprietary Assets**: Zero vendor binaries, zero proprietary SDK headers, and strictly 0 bytes of vendor HMAC keys or session seed tables.
 
-OS-neutral, independent open-source userspace drivers and hardware control daemons for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra). Designed to run cleanly across mainline Linux (glibc / musl), OpenHarmony / HarmonyOS (`aarch64-linux-ohos` musl PIE), and Android-independent userspace stacks with zero proprietary binaries and zero vendor cryptographic key material.
+OS-neutral, independent open-source userspace drivers and hardware control daemons for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra). Designed to run across mainline Linux (glibc / musl), OpenHarmony / HarmonyOS (`aarch64-linux-ohos` musl PIE), and Android-independent userspace stacks with zero proprietary binaries and zero vendor cryptographic key material.
 
 ---
 
@@ -52,7 +52,7 @@ Other subsystems (`vpu-stateless/`, `npu-nnrt/`, `npu-timvx-aot/`, `camera-cdi/`
 
 ---
 
-## 4. Upstream & Downstream Ecosystem
+## 4. Related Repositories
 
 - **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
 - **PaeoniaOS BSP Consumers**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/npu-bridge/`, `common/vpu-bridge/`, `common/ril-bridge/`)

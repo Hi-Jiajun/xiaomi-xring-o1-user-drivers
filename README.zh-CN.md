@@ -2,9 +2,9 @@
 
 # XRING O1 开源用户态驱动仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-23644C)](#5-开源许可证与合规) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证：Apache-2.0 (Core)](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0_Core-23644C)](#5-开源许可证与合规) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零专有资产红线**：仓库内严守零闭源二进制、零私有 SDK 头文件、零原厂密钥字节、零隐私标识与 100% SPDX 合规要求。
 
 面向玄戒 XRING O1 平台（适配小米 15S Pro 与小米平板 7 Ultra 等同芯设备）的操作系统中立、独立开源用户态驱动与硬件守护集合。统一支持主线 Linux（glibc / musl）与 OpenHarmony / HarmonyOS（`aarch64-linux-ohos` musl PIE），仓库内严守零闭源二进制、零原厂密钥字节、零隐私标识与 100% SPDX 合规红线。
@@ -52,7 +52,7 @@ make verify
 
 ---
 
-## 4. 上下游协同与关联生态仓库
+## 4. 相关仓库
 
 - **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 - **PaeoniaOS BSP 适配消费者**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp)（`common/npu-bridge/`、`common/vpu-bridge/`、`common/ril-bridge/`）
