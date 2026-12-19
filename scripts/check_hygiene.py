@@ -382,7 +382,7 @@ def main() -> int:
         if not rev.strip():
             continue
         body = subprocess.check_output(["git", "-C", str(root), "show", "-s", "--format=%B", rev], text=True)
-        if not re.search(r"^Signed-off-by:\s+.+<[^<>\s@]+@[^<>\s@]+>\s*$", body, re.M):
+        if not re.search(r"^Signed-off-by:[ \t]+.+[ \t]+<[^<>\s@]+@[^<>\s@.]+(?:\.[^<>\s@.]+)+>[ \t\r]*$", body, re.M):
             issues.append(f"missing_dco:{rev[:12]}")
 
     if issues:
