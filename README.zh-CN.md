@@ -2,9 +2,9 @@
 
 # XRING O1 开源用户态驱动仓
 
-[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-2563eb)](#5-开源许可证与合规) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![开源许可证: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-23644C)](#5-开源许可证与合规) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）开源硬件轨 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **零专有资产红线**：仓库内严守零闭源二进制、零私有 SDK 头文件、零原厂密钥字节、零隐私标识与 100% SPDX 合规要求。
 
 面向玄戒 XRING O1 平台（适配小米 15S Pro 与小米平板 7 Ultra 等同芯设备）的操作系统中立、独立开源用户态驱动与硬件守护集合。统一支持主线 Linux（glibc / musl）与 OpenHarmony / HarmonyOS（`aarch64-linux-ohos` musl PIE），仓库内严守零闭源二进制、零原厂密钥字节、零隐私标识与 100% SPDX 合规红线。
@@ -15,12 +15,12 @@
 
 | 子目录 | 阶段状态 | 开源许可证 | 职责边界 |
 | :--- | :---: | :---: | :--- |
-| [`open-batterysecret/`](open-batterysecret/) | 现役交付（U-1） | `Apache-2.0` | 纯 C11 零重型依赖事件驱动快充认证与公版 PPS 护栏守护（`NETLINK_KOBJECT_UEVENT` + `poll(-1)`，零定时轮询、零原厂密钥入仓） |
-| [`vpu-stateless/`](vpu-stateless/) | 现役交付（U-3a + U-3b 码控） | `Apache-2.0 OR MIT` | 独立开源 `libxring_vpu_vcmd` 与 `xring-vpu-vcmd-ctl`：VCMD v1.5.0 指令流编解码、64 位 DMA 地址写回、双层 `vc9000d_pp0` 32 寄存器编码、H.264/HEVC/VP9/AV1 与 `VC8000E` VUI 生成、定点 HRD/VBV 开源码控（`xring_vpu_rc`，绕开原厂首帧 `QP>=26` 地板）及 `hw_build_id` 毒化拦截 |
-| [`npu-nnrt/`](npu-nnrt/) | 现役交付（U-3b） | `Apache-2.0 OR MIT` | 独立开源 `libxring_npu_nnrt` 与 `xring-npu-ctl`：VIP9000 NanoQI MP6（`10 MiB` VIP-SRAM、`252 KiB` 可用 OCM）内核 `hpc` LP64 UAPI、Fail-Closed `VPMN` `0x00010020`/`0x00010021` NBG 解析/校验/合成器（支持 `XCRC` 篡改拦截与 `XRING_NPU_NBG_F_FORBID_XCRC`）、零拷贝 DMA-BUF 队列（W/W 与 R/W 重叠拦截 + 空闲 100% 释锁下电）、鸿蒙 `NNRT HDI v2.1` C 适配（`203+9` 算子）及校准后的 Bionic+musl 零 `ioctl` 离线 AOT 编译沙箱校验器 |
-| [`npu-timvx-aot/`](npu-timvx-aot/) | 现役交付（U-3b TIM-VX） | `Apache-2.0 OR MIT` | 独立开源双 ABI 零 `ioctl` 离线 AOT 编译沙箱（外层 OHOS `musl` 启动器 `xring_aot_sandbox_launcher`，集成 Linux Landlock LSM + 97 指令叠加 seccomp-BPF + 原子外置 `.sha256` sidecar；内层 Android API 35 Bionic 单次工作进程 `xring-timvx-aotc`）与零 OpenVX 头文件 C++14 TIM-VX 平台适配层（`libtim_vx_xring_nnrt`，直连仓内 `npu-nnrt/`，修复上游 `GetOutputs()` 缺陷并提供零拷贝 `ImportDmaBufTensor()`） |
-| [`camera-cdi/`](camera-cdi/) | 现役交付（U-4b） | `Apache-2.0 OR MIT` | 独立开源 `libxrisp_cdi` 专业 RAW 探索支线 |
-| [`modem-gpl2/`](modem-gpl2/) | 现役交付（U-4a + U-4c） | `GPL-2.0-only` | 许可证严格物理隔离的独立可执行程序聚合目录（`OpenMIPC` / `OpenThinMD` / `OpenSpeechCCCI` 及补齐 XCAP `simservs` + VoWiFi `WFC_*`/IKEv2 控制面的 `xring-wfc-xcap-ctl`；RCS 运营商商用网关认证除外），仅作为独立进程通过 IPC/Socket 通信，严禁被 Apache-2.0 代码包含或链接 |
+| [`open-batterysecret/`](open-batterysecret/) | 现役（U-1） | `Apache-2.0` | 纯 C11 零重型依赖事件驱动快充认证与公版 PPS 护栏守护（`NETLINK_KOBJECT_UEVENT` + `poll(-1)`，零定时轮询、零原厂密钥入仓） |
+| [`vpu-stateless/`](vpu-stateless/) | 冻结参考（U-3a） | `Apache-2.0 OR MIT` | 独立开源 `libxring_vpu_vcmd` 与 `xring-vpu-vcmd-ctl`：VCMD v1.5.0 指令流编解码、64 位 DMA 地址写回、双层 `vc9000d_pp0` 32 寄存器编码、H.264/HEVC/VP9/AV1 与 `VC8000E` VUI 生成、定点 HRD/VBV 开源码控（`xring_vpu_rc`，绕开原厂首帧 `QP>=26` 地板）及 `hw_build_id` 毒化拦截 |
+| [`npu-nnrt/`](npu-nnrt/) | 可选开关（U-3b） | `Apache-2.0 OR MIT` | 独立开源 `libxring_npu_nnrt` 与 `xring-npu-ctl`：VIP9000 NanoQI MP6（`10 MiB` VIP-SRAM、`252 KiB` 可用 OCM）内核 `hpc` LP64 UAPI、Fail-Closed `VPMN` `0x00010020`/`0x00010021` NBG 解析/校验/合成器（支持 `XCRC` 篡改拦截与 `XRING_NPU_NBG_F_FORBID_XCRC`）、零拷贝 DMA-BUF 队列（W/W 与 R/W 重叠拦截 + 空闲 100% 释锁下电）、鸿蒙 `NNRT HDI v2.1` C 适配（`203+9` 算子）及校准后的 Bionic+musl 零 `ioctl` 离线 AOT 编译沙箱校验器 |
+| [`npu-timvx-aot/`](npu-timvx-aot/) | 可选开关（U-3b TIM-VX） | `Apache-2.0 OR MIT` | 独立开源双 ABI 零 `ioctl` 离线 AOT 编译沙箱（外层 OHOS `musl` 启动器 `xring_aot_sandbox_launcher`，集成 Linux Landlock LSM + 97 指令叠加 seccomp-BPF + 原子外置 `.sha256` sidecar；内层 Android API 35 Bionic 单次工作进程 `xring-timvx-aotc`）与零 OpenVX 头文件 C++14 TIM-VX 平台适配层（`libtim_vx_xring_nnrt`，直连仓内 `npu-nnrt/`，修复上游 `GetOutputs()` 缺陷并提供零拷贝 `ImportDmaBufTensor()`） |
+| [`camera-cdi/`](camera-cdi/) | 冻结参考（U-4b） | `Apache-2.0 OR MIT` | 独立开源 `libxrisp_cdi` 专业 RAW 探索支线 |
+| [`modem-gpl2/`](modem-gpl2/) | 冻结参考（U-4a/c） | `GPL-2.0-only` | 许可证严格物理隔离的独立可执行程序聚合目录（`OpenMIPC` / `OpenThinMD` / `OpenSpeechCCCI` 及补齐 XCAP `simservs` + VoWiFi `WFC_*`/IKEv2 控制面的 `xring-wfc-xcap-ctl`；RCS 运营商商用网关认证除外），仅作为独立进程通过 IPC/Socket 通信，严禁被 Apache-2.0 代码包含或链接 |
 | [`scripts/`](scripts/) | 现役交付 | `Apache-2.0` | 仓库卫生门禁（`check_repo_hygiene.py`）与全自动 L1/L2/L3 确定性构建及防回归测试管道（`build_and_verify.py`） |
 
 ---
@@ -54,8 +54,8 @@ make verify
 
 ## 4. 上下游协同与关联生态仓库
 
-- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
-- **UniOHOS BSP 适配消费者**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp)（`common/npu-bridge/`、`common/vpu-bridge/`、`common/ril-bridge/`）
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun` / 玄戒 `XRING O1`）专题文档](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+- **PaeoniaOS BSP 适配消费者**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp)（`common/npu-bridge/`、`common/vpu-bridge/`、`common/ril-bridge/`）
 - **配套开源内核与固件轨**：[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)、[`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware)、[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
 ---
@@ -63,5 +63,5 @@ make verify
 ## 5. 开源许可证与合规
 
 - **多目录许可证边界**：核心框架、`open-batterysecret/` 与 `scripts/` 采用 [`Apache-2.0`](LICENSE)；`vpu-stateless/`、`npu-nnrt/`、`npu-timvx-aot/` 与 `camera-cdi/` 采用 `Apache-2.0 OR MIT` 双许可（[`LICENSE-MIT`](LICENSE-MIT)）；`modem-gpl2/` 独立进程目录遵循独立 [`GPL-2.0-only`](modem-gpl2/LICENSE) 授权，严禁与 Apache-2.0 二进制链接。
-- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **非官方声明**：本项目为独立开源工程，与小米科技及各芯片厂商无隶属或背书关系，文中型号与代号仅用于硬件兼容说明。
