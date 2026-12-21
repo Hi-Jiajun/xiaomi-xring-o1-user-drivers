@@ -1,0 +1,61 @@
+Hi-Jiajun/xiaomi-xring-o1-user-drivers - License & Attribution Notice
+
+Copyright (c) 2026 XRING O1 Open Drivers Contributors
+
+1. Multi-License Matrix & Strict Isolation Boundary
+   This repository enforces strict directory-level license separation:
+
+   - `Apache-2.0` (see root `LICENSE`):
+     - `open-batterysecret/` (active charging auth & USB-PD PPS guardrail daemon)
+     - `scripts/` (`check_repo_hygiene.py`, `check_hygiene.py`, `build_and_verify.py`)
+     - Root `Makefile` and repository documentation
+
+   - `Apache-2.0 OR MIT` dual-licensed (see root `LICENSE` and `LICENSE-MIT`):
+     - `vpu-stateless/` (`libxring_vpu_vcmd`, `xring-vpu-vcmd-ctl`)
+     - `npu-nnrt/` (`libxring_npu_nnrt`, `xring-npu-ctl`)
+     - `npu-timvx-aot/` (`xring_aot_sandbox_launcher`, `xring-timvx-aotc`,
+       `libtim_vx_xring_nnrt`)
+     - `camera-cdi/` (`libxrisp_cdi`, `xrisp-raw-ctl`)
+
+   - `GPL-2.0-only` mere-aggregation boundary (see `modem-gpl2/LICENSE`):
+     - `modem-gpl2/` (`openmipcd`, `openthinmdd`, `openspeechcccid`,
+       `xring-wfc-xcap-ctl`, `openmipc-hril-bridge`)
+     - Every source, header, script, and Makefile inside `modem-gpl2/` carries
+       `SPDX-License-Identifier: GPL-2.0-only`.
+     - Executables inside `modem-gpl2/` compile strictly as standalone PIE
+       processes (zero `.so` or `.a` library outputs).
+     - Communication with `Apache-2.0` / `MIT` components occurs exclusively
+       over `AF_UNIX` `SOCK_SEQPACKET` IPC sockets authenticated via
+       `SO_PEERCRED`. No `Apache-2.0` / `MIT` component includes headers from or
+       links against `modem-gpl2/`. This boundary is enforced mechanically by
+       `scripts/check_repo_hygiene.py`.
+
+2. Third-Party Copyright & Source Provenance
+   Automated full-tree inspection confirms zero third-party source copyright
+   headers are embedded in production source files in this repository. All
+   original repository code is authored under the project copyright notice:
+   - Copyright (c) 2026 XRING O1 Open Drivers Contributors
+
+3. Public Standards & Protocol References (Interoperability Only)
+   The following public standards and specifications are cited solely for wire
+   compatibility and test-vector verification (no copyrighted specification text
+   or proprietary SDK headers are bundled):
+   - IETF RFCs: RFC 1321, RFC 2104, RFC 2617, RFC 3261, RFC 3629, RFC 3849,
+     RFC 3948, RFC 3966, RFC 3986, RFC 4231, RFC 4291, RFC 4301, RFC 4745,
+     RFC 4825, RFC 5737, RFC 7230, RFC 7232, RFC 7296, RFC 7383, RFC 7616.
+   - 3GPP Technical Specifications: TS 24.623 (`simservs` XML), TS 33.222 (GBA-U).
+   - NIST FIPS 180-4 (SHA-256).
+
+4. Zero Proprietary Assets Guarantee
+   Zero vendor binaries (`.so`, `.ko`, `.img`, `.bin`, `.ta`, `.wmfw`), zero
+   proprietary SDK headers (VeriSilicon/Hantro/Vivante/OpenVX), zero OEM HMAC
+   keys or session seed tables, and zero device subscriber PII (IMEI/IMSI/ICCID)
+   are stored in this repository.
+
+5. Non-Affiliation & Trademark Notice
+   This is an independent open-source project. It is not affiliated with,
+   endorsed by, or sponsored by Xiaomi Corporation, X-Ring technologies Inc.,
+   MediaTek Inc., VeriSilicon Microelectronics, Vivante Corporation, Huawei
+   Technologies Co., Ltd., OpenHarmony, or HarmonyOS. All trademarks, product
+   names, and hardware identifiers are used strictly for device compatibility
+   and interoperability identification.
