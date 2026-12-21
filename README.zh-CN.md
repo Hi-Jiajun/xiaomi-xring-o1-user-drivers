@@ -62,6 +62,6 @@ make verify
 
 ## 5. 开源许可证与合规
 
-- **多目录许可证边界**：核心框架、`open-batterysecret/` 与 `scripts/` 采用 [`Apache-2.0`](LICENSE)；`vpu-stateless/`、`npu-nnrt/`、`npu-timvx-aot/` 与 `camera-cdi/` 采用 `Apache-2.0 OR MIT` 双许可（[`LICENSE-MIT`](LICENSE-MIT)）；`modem-gpl2/` 独立进程目录遵循独立 [`GPL-2.0-only`](modem-gpl2/LICENSE) 授权，严禁与 Apache-2.0 二进制链接。
+- **多目录许可证边界**：核心框架、`open-batterysecret/` 与 `scripts/` 采用 [`Apache-2.0`](LICENSE)；`vpu-stateless/`、`npu-nnrt/`、`npu-timvx-aot/` 与 `camera-cdi/` 采用 `Apache-2.0 OR MIT` 双许可（[`LICENSE-MIT`](LICENSE-MIT)）；`modem-gpl2/` 独立进程目录遵循独立 [`GPL-2.0-only`](modem-gpl2/LICENSE) 授权，严禁与 Apache-2.0 二进制链接。完整许可矩阵、第三方归属核查与标准引用见 [`NOTICE`](NOTICE)。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
-- **非官方声明**：本项目为独立开源工程，与小米科技及各芯片厂商无隶属或背书关系，文中型号与代号仅用于硬件兼容说明。
+- **非官方声明**：本项目为独立开源工程，与小米科技、玄戒科技、联发科、芯原、Vivante、华为、OpenHarmony 及 HarmonyOS 无隶属或背书关系，文中商标与硬件型号仅用于兼容说明。
