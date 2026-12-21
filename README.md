@@ -2,9 +2,9 @@
 
 # XRING O1 Open Userspace Drivers
 
-[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![License: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-23644C)](#5-license-and-compliance) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml/badge.svg)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/Hi-Jiajun/xiaomi-xring-o1-user-drivers?include_prereleases&label=Release)](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers/releases) [![License: Apache-2.0 (Core)](https://img.shields.io/badge/License-Apache--2.0_Core-23644C)](#5-license-and-compliance) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Drivers Track — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Open Drivers Track — PaeoniaOS Docs Portal](https://paeoniaos.com/devices/xiaomi-dijun)  
 > **Zero Proprietary Assets**: Zero vendor binaries, zero proprietary SDK headers, and strictly 0 bytes of vendor HMAC keys or session seed tables.
 
 OS-neutral, independent open-source userspace drivers and hardware control daemons for the Xiaomi XRING O1 platform (covering Xiaomi 15S Pro and Xiaomi Pad 7 Ultra). Designed to run across mainline Linux (glibc / musl), OpenHarmony / HarmonyOS (`aarch64-linux-ohos` musl PIE), and Android-independent userspace stacks with zero proprietary binaries and zero vendor cryptographic key material.
@@ -54,7 +54,7 @@ Other subsystems (`vpu-stateless/`, `npu-nnrt/`, `npu-timvx-aot/`, `camera-cdi/`
 
 ## 4. Related Repositories
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Guide](https://paeoniaos.com/devices/xiaomi-dijun)
 - **PaeoniaOS BSP Consumers**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) (`common/npu-bridge/`, `common/vpu-bridge/`, `common/ril-bridge/`)
 - **Companion Kernel & Firmware Track**: [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules), [`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware), [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 
